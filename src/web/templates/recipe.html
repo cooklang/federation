@@ -298,7 +298,7 @@
                 <span>Print Recipe</span>
             </button>
 
-            {% if !recipe.source_url.is_empty() %}
+            {% if recipe.source_url.starts_with("http://") || recipe.source_url.starts_with("https://") %}
             <a
                 href="{{ recipe.source_url }}"
                 target="_blank"

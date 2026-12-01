@@ -1,8 +1,8 @@
 // Feed validation utilities
 
 use crate::error::{Error, Result};
+use crate::utils::safe_http;
 use crate::utils::validation::validate_url;
-use reqwest::Client;
 use std::time::Duration;
 
 /// Information about a validated feed
@@ -19,14 +19,23 @@ pub async fn validate_feed_url(url: &str) -> Result<FeedInfo> {
     // First validate the URL format and security
     validate_url(url)?;
 
+    fetch_feed_info(url).await
+}
+
+/// Fetch and parse a feed whose URL has already passed `validate_url`.
+async fn fetch_feed_info(url: &str) -> Result<FeedInfo> {
     // Fetch the feed
-    let client = Client::builder()
+    let client = safe_http::client_builder()
         .user_agent("Cooklang-Federation-Validator/1.0")
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(Error::Http)?;
 
-    let response = client.get(url).send().await.map_err(Error::Http)?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(safe_http::into_error)?;
 
     if !response.status().is_success() {
         return Err(Error::FeedParse(format!(
@@ -81,6 +90,50 @@ mod tests {
     async fn test_validate_feed_url_invalid_url() {
         let result = validate_feed_url("not-a-url").await;
         assert!(result.is_err());
+    }
+
+    const INTERNAL_FEED: &str =
+        "<rss version=\"2.0\"><channel><title>internal</title></channel></rss>";
+
+    #[tokio::test]
+    async fn refuses_a_host_name_that_resolves_to_loopback() {
+        let mut internal = mockito::Server::new_async().await;
+        let feed = internal
+            .mock("GET", "/feed.xml")
+            .with_body(INTERNAL_FEED)
+            .expect(0)
+            .create_async()
+            .await;
+
+        let port = internal.socket_address().port();
+        let result = fetch_feed_info(&format!("http://localhost:{port}/feed.xml")).await;
+
+        assert!(result.is_err(), "read an internal feed: {result:?}");
+        feed.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn refuses_a_redirect_to_a_loopback_address() {
+        let mut internal = mockito::Server::new_async().await;
+        let feed = internal
+            .mock("GET", "/feed.xml")
+            .with_body(INTERNAL_FEED)
+            .expect(0)
+            .create_async()
+            .await;
+
+        let mut outside = mockito::Server::new_async().await;
+        outside
+            .mock("GET", "/feed.xml")
+            .with_status(302)
+            .with_header("location", &format!("{}/feed.xml", internal.url()))
+            .create_async()
+            .await;
+
+        let result = fetch_feed_info(&format!("{}/feed.xml", outside.url())).await;
+
+        assert!(result.is_err(), "followed a redirect inwards: {result:?}");
+        feed.assert_async().await;
     }
 
     #[tokio::test]

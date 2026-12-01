@@ -546,16 +546,21 @@ pub async fn recipe_detail(
         locale_detected: recipe.locale_source.as_deref() == Some("detected"),
     };
 
-    // Generate Schema.org JSON-LD
-    let schema = super::schema::recipe_to_schema_json(&recipe_data);
-    let schema_json = serde_json::to_string_pretty(&schema).unwrap_or_else(|_| "{}".to_string());
-
-    let meta_description = recipe_meta_description(&recipe_data.title, &recipe_data.summary);
     let canonical_url = format!(
         "{}/recipes/{}",
         super::seo::base_url(&state),
         recipe_data.id
     );
+
+    Ok(Html(render_recipe_page(recipe_data, canonical_url)?))
+}
+
+/// Render the recipe detail page, including its Schema.org JSON-LD block.
+fn render_recipe_page(recipe_data: RecipeData, canonical_url: String) -> Result<String> {
+    let schema = super::schema::recipe_to_schema_json(&recipe_data);
+    let schema_json = super::schema::json_ld_script_content(&schema);
+
+    let meta_description = recipe_meta_description(&recipe_data.title, &recipe_data.summary);
 
     let template = RecipeTemplate {
         recipe: recipe_data,
@@ -564,9 +569,9 @@ pub async fn recipe_detail(
         canonical_url,
     };
 
-    Ok(Html(template.render().map_err(|e| {
-        Error::Internal(format!("Template render failed: {e}"))
-    })?))
+    template
+        .render()
+        .map_err(|e| Error::Internal(format!("Template render failed: {e}")))
 }
 
 /// Feeds page template
@@ -907,4 +912,92 @@ pub async fn validate_page(Query(params): Query<ValidateParams>) -> Result<impl 
     Ok(Html(template.render().map_err(|e| {
         Error::Internal(format!("Template render failed: {e}"))
     })?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn recipe_titled(title: &str) -> RecipeData {
+        RecipeData {
+            id: 1,
+            title: title.to_string(),
+            summary: String::new(),
+            parsed_sections: None,
+            ingredients: vec![],
+            cookware: vec![],
+            tags: vec![],
+            servings: String::new(),
+            total_time_minutes: String::new(),
+            active_time_minutes: String::new(),
+            difficulty: String::new(),
+            image_url: String::new(),
+            source_url: String::new(),
+            feed: FeedData {
+                id: 1,
+                title: "Test Feed".to_string(),
+                author: String::new(),
+            },
+            metadata: None,
+            locale: String::new(),
+            locale_name: String::new(),
+            locale_detected: false,
+        }
+    }
+
+    /// The text between the JSON-LD `<script>` tag and the first `</script`,
+    /// which is where an HTML parser ends the element.
+    fn json_ld_block(html: &str) -> &str {
+        let open = "<script type=\"application/ld+json\">";
+        let start = html.find(open).expect("page has a JSON-LD block") + open.len();
+        let len = html[start..]
+            .to_ascii_lowercase()
+            .find("</script")
+            .expect("JSON-LD block is closed");
+        &html[start..start + len]
+    }
+
+    #[test]
+    fn recipe_title_cannot_close_the_json_ld_script_block() {
+        let payload =
+            "</script><script>document.documentElement.setAttribute('data-xss','1')</script>";
+
+        let html = render_recipe_page(
+            recipe_titled(payload),
+            "https://example.test/recipes/1".to_string(),
+        )
+        .unwrap();
+
+        // If the title had ended the block early, what is left would not be
+        // the complete JSON document.
+        let schema: serde_json::Value = serde_json::from_str(json_ld_block(&html))
+            .expect("JSON-LD block holds the whole schema document");
+        assert_eq!(schema["name"], payload);
+        assert!(
+            !html.contains("<script>document.documentElement"),
+            "the title must not appear as markup anywhere on the page"
+        );
+    }
+
+    #[test]
+    fn recipe_source_link_is_only_rendered_for_http_urls() {
+        let mut recipe = recipe_titled("Soup");
+        recipe.source_url = "javascript:alert(document.domain)".to_string();
+
+        let html =
+            render_recipe_page(recipe, "https://example.test/recipes/1".to_string()).unwrap();
+
+        assert!(!html.contains("href=\"javascript:"));
+    }
+
+    #[test]
+    fn recipe_source_link_is_rendered_for_https_urls() {
+        let mut recipe = recipe_titled("Soup");
+        recipe.source_url = "https://example.com/soup".to_string();
+
+        let html =
+            render_recipe_page(recipe, "https://example.test/recipes/1".to_string()).unwrap();
+
+        assert!(html.contains("href=\"https://example.com/soup\""));
+    }
 }

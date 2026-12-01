@@ -1,10 +1,15 @@
 use crate::error::{Error, Result};
+use crate::utils::safe_http;
 use reqwest::{header, Client, Response, StatusCode};
 use std::time::Duration;
 use tokio::time::sleep;
 use tracing::{debug, warn};
 
-/// HTTP fetcher with retry logic and rate limiting
+/// HTTP fetcher with retry logic and rate limiting.
+///
+/// Host names and redirects are guarded against internal destinations by
+/// [`safe_http`]. A URL whose host is an IP literal is not, so callers must
+/// pass URLs from outside through `validate_url` first.
 pub struct Fetcher {
     client: Client,
     max_retries: u32,
@@ -32,10 +37,9 @@ pub enum FetchOutcome {
 
 impl Fetcher {
     pub fn new(user_agent: String, max_feed_size: usize) -> Result<Self> {
-        let client = Client::builder()
+        let client = safe_http::client_builder()
             .user_agent(user_agent)
             .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::limited(10))
             .build()
             .map_err(Error::Http)?;
 
@@ -104,7 +108,9 @@ impl Fetcher {
             request = request.header(header::IF_MODIFIED_SINCE, last_modified);
         }
 
-        let response = request.send().await?;
+        // A refusal by the SSRF guards becomes a validation error, which is
+        // not retried: asking again would only be refused again.
+        let response = request.send().await.map_err(safe_http::into_error)?;
 
         // 304 means our cached copy is still current - a success, not a failure
         if response.status() == StatusCode::NOT_MODIFIED {

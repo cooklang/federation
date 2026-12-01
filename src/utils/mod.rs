@@ -1,5 +1,6 @@
 // Utility functions
 pub mod feed_validation;
+pub mod safe_http;
 pub mod sanitize;
 pub mod validation;
 
