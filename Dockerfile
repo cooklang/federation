@@ -1,5 +1,5 @@
 # Build stage
-FROM rust:1.99.1-bookworm AS builder
+FROM rust:1.100.0-bookworm AS builder
 
 WORKDIR /app
 
@@ -35,7 +35,7 @@ RUN ./tailwindcss -i ./styles/input.css -o ./src/web/static/css/output.css --min
 RUN cargo build --release
 
 # Runtime stage
-FROM debian:13.7-slim
+FROM debian:13.8-slim
 
 # Install required runtime dependencies
 RUN apt-get update && apt-get install -y \
