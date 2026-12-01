@@ -296,6 +296,30 @@ fn step_to_text(step: &crate::indexer::cooklang_parser::StepData) -> String {
     text.trim().to_string()
 }
 
+/// Serialise a JSON-LD document for embedding in a `<script>` element.
+///
+/// The values come from feeds we do not control, and JSON escaping alone
+/// leaves `<` intact, so a title containing `</script>` would end the element
+/// and let the rest be parsed as markup. Serialised JSON only ever contains
+/// these characters inside string literals, where the `\uXXXX` form means the
+/// same thing, so the document a JSON-LD consumer reads is unchanged.
+pub fn json_ld_script_content(schema: &Value) -> String {
+    let json = serde_json::to_string_pretty(schema).unwrap_or_else(|_| "{}".to_string());
+
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        match c {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::handlers::FeedData;
@@ -365,5 +389,28 @@ mod tests {
         assert_eq!(extract_number("30 minutes"), Some(30));
         assert_eq!(extract_number("1 hour"), Some(1));
         assert_eq!(extract_number("no number"), None);
+    }
+
+    #[test]
+    fn json_ld_script_content_has_no_html_significant_characters() {
+        let schema = json!({ "name": "</script><!--<script>&amp; a\u{2028}b\u{2029}c" });
+
+        let out = json_ld_script_content(&schema);
+
+        for forbidden in ['<', '>', '&', '\u{2028}', '\u{2029}'] {
+            assert!(!out.contains(forbidden), "{forbidden:?} left in {out}");
+        }
+    }
+
+    #[test]
+    fn json_ld_script_content_round_trips_to_the_same_document() {
+        let schema = json!({
+            "name": "</script><!--<script>&amp; a\u{2028}b\u{2029}c",
+            "recipeIngredient": ["1 < 2", "salt & pepper"]
+        });
+
+        let parsed: Value = serde_json::from_str(&json_ld_script_content(&schema)).unwrap();
+
+        assert_eq!(parsed, schema);
     }
 }
