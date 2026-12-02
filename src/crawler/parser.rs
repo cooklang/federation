@@ -57,7 +57,9 @@ pub fn parse_feed(content: &str) -> Result<ParsedFeed> {
         .and_then(|a| a.name.clone())
         .or_else(|| feed.contributors.first().and_then(|c| c.name.clone()));
 
-    let updated = feed.updated;
+    let updated = feed
+        .updated
+        .and_then(|z| to_utc(z.timestamp().as_microsecond()));
 
     // Extract cooklang:image URLs from raw XML (feed_rs doesn't parse custom namespaces)
     let cooklang_images = extract_cooklang_images(content);
@@ -146,8 +148,12 @@ fn parse_entry(
         });
 
     // Get published date
-    let published = entry.published;
-    let updated = entry.updated;
+    let published = entry
+        .published
+        .and_then(|z| to_utc(z.timestamp().as_microsecond()));
+    let updated = entry
+        .updated
+        .and_then(|z| to_utc(z.timestamp().as_microsecond()));
 
     // Extract tags from categories
     let tags: Vec<String> = entry.categories.into_iter().map(|c| c.term).collect();
@@ -208,6 +214,11 @@ fn extract_cooklang_images(content: &str) -> HashMap<String, String> {
 fn extract_cooklang_image_from_block(block: &str) -> Option<String> {
     let re = Regex::new(r"<cooklang:image>([^<]+)</cooklang:image>").unwrap();
     re.captures(block).map(|cap| cap[1].trim().to_string())
+}
+
+/// feed-rs 3.1 reports times as `jiff::ZonedDateTime`; the rest of the crate uses chrono.
+fn to_utc(micros: i64) -> Option<DateTime<Utc>> {
+    DateTime::from_timestamp_micros(micros)
 }
 
 #[cfg(test)]
