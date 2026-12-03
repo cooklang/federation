@@ -31,8 +31,14 @@ COPY config ./config
 # Build Tailwind CSS
 RUN ./tailwindcss -i ./styles/input.css -o ./src/web/static/css/output.css --minify
 
-# Build application
-RUN cargo build --release
+# Build application. Touch the crate roots first: COPY keeps the checkout's
+# mtimes, and when those are older than the dummy build above, cargo thinks
+# the dummy binary is up to date and ships `fn main() {}` (federation 0.5.3
+# exited 0 at start-up because of this).
+RUN touch src/main.rs src/lib.rs && cargo build --release
+
+# Fail the build if the dummy binary slipped through again.
+RUN test "$(stat -c %s target/release/federation)" -gt 5000000
 
 # Runtime stage
 FROM debian:13.8-slim
