@@ -1,5 +1,5 @@
 # Build stage
-FROM rust:1.100.0-bookworm AS builder
+FROM rust:1.100.1-bookworm AS builder
 
 WORKDIR /app
 
