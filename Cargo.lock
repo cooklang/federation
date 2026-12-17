@@ -568,9 +568,9 @@ checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
 
 [[package]]
 name = "cooklang"
-version = "0.22.0"
+version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7094606b41b3384a672826cfe7d63b442a92e06ce6f9d92b593fe654e591a115"
+checksum = "cd2633a1b7474519af12717292a0f83760555c61c3e0c059686f7db58659b8d2"
 dependencies = [
  "bitflags",
  "codesnake",
