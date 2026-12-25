@@ -290,6 +290,39 @@ async fn an_interrupted_import_is_completed_by_the_next_sync() {
 }
 
 #[tokio::test]
+async fn a_forced_backfill_lets_the_next_sync_find_missing_files() {
+    let h = Harness::new().await;
+    let mut repo = FakeRepo::new("alice", "recipes").await;
+    repo.set_files(&[
+        ("a.cook", "Bake @flour{}.\n"),
+        ("b.cook", "Boil @rice{}.\n"),
+    ])
+    .await;
+    let indexer = h.indexer(&repo);
+    let feed_id = indexer.add_repository(&repo.url()).await.unwrap();
+
+    // As left by an older version when the download of b.cook failed.
+    sqlx::query("DELETE FROM recipes WHERE title = 'B'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    indexer.index_repository(feed_id).await.unwrap();
+    assert_eq!(h.titles().await, vec!["A"]);
+
+    federation::cli::commands::backfill_locales(&h.pool, &h.search, false)
+        .await
+        .unwrap();
+    indexer.index_repository(feed_id).await.unwrap();
+    assert_eq!(h.titles().await, vec!["A"], "only --force rechecks");
+
+    federation::cli::commands::backfill_locales(&h.pool, &h.search, true)
+        .await
+        .unwrap();
+    indexer.index_repository(feed_id).await.unwrap();
+    assert_eq!(h.titles().await, vec!["A", "B"]);
+}
+
+#[tokio::test]
 async fn a_file_name_with_url_characters_is_downloaded() {
     let h = Harness::new().await;
     let mut repo = FakeRepo::new("alice", "recipes").await;

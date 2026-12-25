@@ -439,6 +439,9 @@ pub struct BackfillStats {
 /// ingredients, and to recipes whose import was interrupted. A recipe with any
 /// ingredient that is not in its content keeps its list. A GitHub recipe with
 /// no stored tags gets the ones its file declares.
+///
+/// Files that never reached the database cannot be repaired from it, so `force`
+/// also makes the next sync check every file of every GitHub repository.
 pub async fn backfill_locales(
     pool: &crate::db::DbPool,
     search_index: &crate::indexer::search::SearchIndex,
@@ -597,6 +600,10 @@ pub async fn backfill_locales(
 
             stats.updated += 1;
         }
+    }
+
+    if force {
+        crate::db::github::forget_github_feed_commits(pool).await?;
     }
 
     Ok(stats)

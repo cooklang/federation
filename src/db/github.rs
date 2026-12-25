@@ -121,6 +121,16 @@ pub async fn update_github_feed_commit(
     Ok(feed)
 }
 
+/// Forget the imported commit of every repository, so the next sync compares all
+/// their files with the stored ones instead of skipping unchanged repositories
+pub async fn forget_github_feed_commits(pool: &DbPool) -> Result<()> {
+    sqlx::query("UPDATE github_feeds SET last_commit_sha = NULL")
+        .execute(pool)
+        .await?;
+
+    Ok(())
+}
+
 /// Update GitHub feed default branch
 pub async fn update_github_feed_branch(
     pool: &DbPool,

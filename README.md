@@ -257,7 +257,8 @@ Environment variables (see `.env.example`):
 A GitHub file or feed entry that fails to import is now retried on the next run
 instead of waiting for its next change. Recipes that an earlier version imported
 only partly can be missing from the search or lack ingredients and tags. The full rebuild repairs
-them. Stop the app first:
+them, and the first sync after it checks every GitHub repository for files that
+never arrived. Stop the app first:
 
 ```bash
 federation backfill-locales --force
@@ -307,7 +308,8 @@ docker compose up -d app
 its tags, ingredients and feed title, fills missing servings, total time
 and difficulty from the recipe's Cooklang metadata, and fills the ingredient
 list of every recipe that has none or only a part of it stored from its Cooklang
-content (a list with any other ingredient is kept). (`federation reindex <url>` is a
+content (a list with any other ingredient is kept). The next sync then checks
+every file of every GitHub repository once. (`federation reindex <url>` is a
 different command: it deletes one feed's recipes from the database and
 re-crawls that feed, and it does not rebuild the search index.) Recipes with
 no stored content are not indexed by the rebuild and will not appear in
