@@ -200,8 +200,11 @@ impl GitHubIndexer {
             );
         }
 
-        self.follow_moved_files(&github_feed, &cook_files, &cook_paths)
-            .await?;
+        // A cut-off listing does not tell which files are gone
+        if !tree.truncated {
+            self.follow_moved_files(&github_feed, &cook_files, &cook_paths)
+                .await?;
+        }
 
         let total_recipes = cook_files.len();
         info!(
