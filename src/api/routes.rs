@@ -9,8 +9,8 @@ use tower_http::{
 #[cfg(not(test))]
 use {
     crate::api::rate_limit::{
-        governor_burst, governor_period, rate_limit_error_response, ClientIpKeyExtractor,
-        ClientNetworkKeyExtractor, VALIDATE_BURST, VALIDATE_PERIOD,
+        governor_burst, governor_period, rate_limit_error_response, ClientKeyExtractor,
+        VALIDATE_BURST, VALIDATE_PERIOD,
     },
     std::net::IpAddr,
     std::sync::Arc,
@@ -113,11 +113,11 @@ pub fn create_router(state: AppState, settings: &Settings) -> Router {
         let period = governor_period(settings.server.api_rate_limit);
         let burst = governor_burst(settings.server.api_rate_limit);
         (
-            rate_limited(api_routes, ClientIpKeyExtractor, period, burst),
-            rate_limited(web_routes, ClientNetworkKeyExtractor, period, burst),
+            rate_limited(api_routes, ClientKeyExtractor, period, burst),
+            rate_limited(web_routes, ClientKeyExtractor, period, burst),
             rate_limited(
                 validate_routes,
-                ClientNetworkKeyExtractor,
+                ClientKeyExtractor,
                 VALIDATE_PERIOD,
                 VALIDATE_BURST,
             ),

@@ -26,6 +26,9 @@ use tracing::{debug, error, info, warn};
 /// default rate of one request per second.
 const MAX_CRAWL_TIME: Duration = Duration::from_secs(3600);
 
+/// Hosts with a rate limiter before the idle ones are forgotten.
+const MAX_RATE_LIMITERS: usize = 1_000;
+
 /// Most recipes kept for one feed, and most bytes of content. The largest feed
 /// has under 2,000 recipes in 2 MB.
 const MAX_FEED_USAGE: FeedUsage = FeedUsage {
@@ -466,6 +469,11 @@ impl Crawler {
     async fn apply_rate_limit(&self, domain: &str) {
         let mut limiters = self.rate_limiters.lock().await;
 
+        // Feeds choose the hosts, so the map must not keep them all.
+        if limiters.len() >= MAX_RATE_LIMITERS && !limiters.contains_key(domain) {
+            limiters.retain(|_, limiter| Arc::strong_count(limiter) > 1 || !limiter.is_idle());
+        }
+
         let limiter = limiters
             .entry(domain.to_string())
             .or_insert_with(|| Arc::new(RateLimiter::new(self.config.rate_limit)));
@@ -715,6 +723,29 @@ mod tests {
 
         let crawler = Crawler::new(config);
         assert!(crawler.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_hosts_are_forgotten() {
+        let crawler = Crawler::new(CrawlerConfig {
+            interval_seconds: 3600,
+            max_feed_size: 5_242_880,
+            max_recipe_size: 1_048_576,
+            rate_limit: 1,
+            user_agent: "TestBot/1.0".to_string(),
+        })
+        .unwrap();
+        for host in 0..MAX_RATE_LIMITERS {
+            crawler.apply_rate_limit(&format!("{host}.example")).await;
+        }
+        tokio::time::advance(Duration::from_secs(5)).await;
+        crawler.apply_rate_limit("busy.example").await;
+        assert_eq!(crawler.rate_limiters.lock().await.len(), 1);
+
+        // Still limited: a host that was just used is not forgotten.
+        let start = tokio::time::Instant::now();
+        crawler.apply_rate_limit("busy.example").await;
+        assert!(start.elapsed() >= Duration::from_millis(900));
     }
 
     #[test]

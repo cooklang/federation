@@ -50,10 +50,13 @@ fn is_proxy(ip: IpAddr) -> bool {
 }
 
 /// `tower_governor` key extractor using [`client_ip`] with axum's `ConnectInfo`.
+///
+/// All of an IPv6 /64 is one client: that is what a single household or server
+/// is given, so one client can use any number of addresses in it.
 #[derive(Clone, Copy, Debug)]
-pub struct ClientIpKeyExtractor;
+pub struct ClientKeyExtractor;
 
-impl KeyExtractor for ClientIpKeyExtractor {
+impl KeyExtractor for ClientKeyExtractor {
     type Key = IpAddr;
 
     fn extract<T>(&self, req: &Request<T>) -> Result<Self::Key, GovernorError> {
@@ -61,21 +64,7 @@ impl KeyExtractor for ClientIpKeyExtractor {
             .extensions()
             .get::<ConnectInfo<SocketAddr>>()
             .map(|ConnectInfo(addr)| *addr);
-        Ok(client_ip(req.headers(), peer))
-    }
-}
-
-/// Like [`ClientIpKeyExtractor`], but all of an IPv6 /64 is one client: that is
-/// what a single household or server is given, so one client can use any number
-/// of addresses in it.
-#[derive(Clone, Copy, Debug)]
-pub struct ClientNetworkKeyExtractor;
-
-impl KeyExtractor for ClientNetworkKeyExtractor {
-    type Key = IpAddr;
-
-    fn extract<T>(&self, req: &Request<T>) -> Result<Self::Key, GovernorError> {
-        ClientIpKeyExtractor.extract(req).map(network)
+        Ok(network(client_ip(req.headers(), peer)))
     }
 }
 
@@ -161,7 +150,7 @@ mod tests {
     }
 
     #[test]
-    fn an_ipv6_network_is_one_client_of_the_web_pages() {
+    fn an_ipv6_network_is_one_client() {
         assert_eq!(network(ip("2001:db8:1:2:3:4:5:6")), ip("2001:db8:1:2::"));
         assert_eq!(network(ip("203.0.113.7")), ip("203.0.113.7"));
         assert_eq!(network(ip("::ffff:203.0.113.7")), ip("203.0.113.7"));
@@ -261,7 +250,7 @@ mod tests {
             "203.0.113.7:5000".parse().unwrap(),
         ));
         assert_eq!(
-            ClientIpKeyExtractor.extract(&request).unwrap(),
+            ClientKeyExtractor.extract(&request).unwrap(),
             ip("203.0.113.7")
         );
     }

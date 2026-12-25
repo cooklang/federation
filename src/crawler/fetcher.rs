@@ -233,6 +233,14 @@ impl RateLimiter {
         }
     }
 
+    /// Whether the next request may go out at once, so that forgetting this
+    /// limiter changes nothing.
+    pub fn is_idle(&self) -> bool {
+        self.last_request
+            .try_lock()
+            .is_ok_and(|last| last.is_none_or(|time| time.elapsed() >= self.delay))
+    }
+
     /// Wait if necessary to respect rate limit
     pub async fn wait(&self) {
         // Calculate wait time inside lock scope, then release lock before sleeping

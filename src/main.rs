@@ -23,7 +23,10 @@ async fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info,federation=debug".into()),
         )
-        .with(tracing_subscriber::fmt::layer())
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(federation::utils::log_lines::SingleLine(std::io::stdout)),
+        )
         .init();
 
     // Parse CLI arguments

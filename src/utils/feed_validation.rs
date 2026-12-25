@@ -5,9 +5,15 @@ use crate::utils::validation::validate_url;
 use crate::utils::{run_blocking, safe_feed, safe_http};
 use std::time::Duration;
 use tokio::sync::Semaphore;
+use tracing::info;
 
 /// Largest feed read, the default of the crawler's `MAX_FEED_SIZE`.
 const MAX_FEED_BYTES: usize = 5_242_880;
+
+/// The answer whenever no connection is made. The reason goes to the log only:
+/// whether a host name is unknown, down or internal is nothing to tell visitors.
+const UNREACHABLE: &str =
+    "The feed could not be fetched: check the address, and that it can be reached from the internet";
 
 /// Feeds parsed at the same time: a parsed feed takes many times its size.
 static PARSES: Semaphore = Semaphore::const_new(2);
@@ -38,11 +44,14 @@ async fn fetch_feed_info(url: &str) -> Result<FeedInfo> {
         .build()
         .map_err(Error::Http)?;
 
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(safe_http::into_error)?;
+    let response = client.get(url).send().await.map_err(|e| {
+        info!(
+            "Validation could not fetch {}: {}",
+            url,
+            safe_http::into_error(e)
+        );
+        Error::Validation(UNREACHABLE.to_string())
+    })?;
 
     if !response.status().is_success() {
         return Err(Error::FeedParse(format!(
@@ -120,6 +129,32 @@ mod tests {
 
         assert!(result.is_err(), "read an internal feed: {result:?}");
         feed.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn the_answer_does_not_tell_whether_a_host_is_internal() {
+        let internal = mockito::Server::new_async().await;
+        let mut outside = mockito::Server::new_async().await;
+        outside
+            .mock("GET", "/feed.xml")
+            .with_status(302)
+            .with_header("location", &format!("{}/feed.xml", internal.url()))
+            .create_async()
+            .await;
+        let port = internal.socket_address().port();
+
+        for url in [
+            format!("http://localhost:{port}/feed.xml"),
+            "http://no-such-host.invalid/feed.xml".to_string(),
+            "http://127.0.0.1:1/feed.xml".to_string(),
+            format!("{}/feed.xml", outside.url()),
+        ] {
+            let error = fetch_feed_info(&url).await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("Validation error: {UNREACHABLE}")
+            );
+        }
     }
 
     #[tokio::test]
