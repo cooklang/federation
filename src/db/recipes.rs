@@ -336,6 +336,27 @@ pub async fn count_recipes_by_feed(pool: &DbPool, feed_id: i64) -> Result<i64> {
     Ok(count.0)
 }
 
+/// What a feed's recipes take up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeedUsage {
+    pub recipes: i64,
+    pub content_bytes: i64,
+}
+
+/// Count a feed's recipes and the bytes of their content.
+pub async fn feed_usage(pool: &DbPool, feed_id: i64) -> Result<FeedUsage> {
+    let (recipes, content_bytes) = sqlx::query_as(
+        "SELECT COUNT(*), COALESCE(SUM(OCTET_LENGTH(content)), 0) FROM recipes WHERE feed_id = ?",
+    )
+    .bind(feed_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(FeedUsage {
+        recipes,
+        content_bytes,
+    })
+}
+
 /// Count all recipes
 pub async fn count_all_recipes(pool: &DbPool) -> Result<i64> {
     let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM recipes")

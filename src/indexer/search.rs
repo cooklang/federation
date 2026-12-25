@@ -185,6 +185,20 @@ impl SearchIndex {
         recipe: &Recipe,
         extras: &IndexExtras,
     ) -> Result<()> {
+        // Rendered prose, not raw Cooklang markup.
+        let instructions = recipe.content.as_deref().map(instructions_text);
+        self.index_recipe_text(writer, recipe, extras, instructions)
+    }
+
+    /// [`Self::index_recipe_full`] with the text of the recipe's content
+    /// already rendered, which is the expensive part.
+    pub(crate) fn index_recipe_text(
+        &self,
+        writer: &mut IndexWriter,
+        recipe: &Recipe,
+        extras: &IndexExtras,
+        instructions: Option<String>,
+    ) -> Result<()> {
         debug!("Indexing recipe: {}", recipe.id);
 
         // Delete existing documents with this recipe_id FIRST
@@ -208,9 +222,8 @@ impl SearchIndex {
             doc.add_text(self.schema.summary, summary);
         }
 
-        // Add instructions as rendered prose, not raw Cooklang markup
-        if let Some(content) = &recipe.content {
-            doc.add_text(self.schema.instructions, instructions_text(content));
+        if let Some(instructions) = instructions {
+            doc.add_text(self.schema.instructions, instructions);
         }
 
         if let Some(servings) = recipe.servings {

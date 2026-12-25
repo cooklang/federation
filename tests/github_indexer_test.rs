@@ -205,6 +205,50 @@ async fn title_comes_from_metadata_or_a_humanized_filename() {
 }
 
 #[tokio::test]
+async fn only_so_much_of_a_repository_is_indexed() {
+    let h = Harness::new().await;
+    let mut repo = FakeRepo::new("alice", "recipes").await;
+    let large = format!("Stir. -- {}\n", "x".repeat(200));
+    repo.set_files(&[
+        ("a.cook", "Bake @flour{}.\n"),
+        ("b.cook", large.as_str()),
+        ("c.cook", "Boil @rice{}.\n"),
+        ("d.cook", "Fry @egg{}.\n"),
+    ])
+    .await;
+    let with_limits = |limit: fn(&mut GitHubConfig)| {
+        let mut config = repo.config();
+        limit(&mut config);
+        GitHubIndexer::new(config, h.pool.clone(), h.search.clone()).unwrap()
+    };
+
+    // The large file is passed over; the third small one is one too many.
+    let indexer = with_limits(|config| {
+        config.max_file_size_bytes = 100;
+        config.max_files_per_repo = 2;
+    });
+    let feed_id = indexer.add_repository(&repo.url()).await.unwrap();
+    assert_eq!(h.titles().await, vec!["A", "C"]);
+
+    let forget_commit = || async {
+        sqlx::query("UPDATE github_feeds SET last_commit_sha = NULL")
+            .execute(&h.pool)
+            .await
+            .unwrap();
+    };
+    forget_commit().await;
+    let indexer = with_limits(|_| {});
+    indexer.index_repository(feed_id).await.unwrap();
+    assert_eq!(h.titles().await, vec!["A", "B", "C", "D"]);
+
+    // Recipes past a limit stay as long as their files do.
+    forget_commit().await;
+    let indexer = with_limits(|config| config.max_bytes_per_repo = 20);
+    indexer.index_repository(feed_id).await.unwrap();
+    assert_eq!(h.titles().await, vec!["A", "B", "C", "D"]);
+}
+
+#[tokio::test]
 async fn a_changed_file_refreshes_title_content_and_image() {
     let h = Harness::new().await;
     let mut repo = FakeRepo::new("alice", "recipes").await;

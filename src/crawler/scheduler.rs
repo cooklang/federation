@@ -45,10 +45,13 @@ impl Scheduler {
                     error!("Error processing feeds: {}", e);
                 }
 
-                // Publishers can bring new tag names on every crawl; without
-                // this the ones no recipe uses any more pile up.
+                // Publishers can bring new tag and ingredient names on every
+                // crawl; without this the ones no recipe uses any more pile up.
                 if let Err(e) = self.cleanup_unused_tags().await {
                     error!("Error cleaning up unused tags: {}", e);
+                }
+                if let Err(e) = self.cleanup_unused_ingredients().await {
+                    error!("Error cleaning up unused ingredients: {}", e);
                 }
             }
         })
@@ -158,8 +161,14 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Clean up unused ingredients
+    /// Clean up unused ingredients once there are many. A few are left alone:
+    /// they are part of the ingredient total the site shows.
     pub async fn cleanup_unused_ingredients(&self) -> Result<()> {
+        const TOLERATED: i64 = 10_000;
+        if db::ingredients::count_unused_ingredients(&self.pool).await? <= TOLERATED {
+            return Ok(());
+        }
+
         info!("Starting cleanup of unused ingredients");
 
         let deleted = db::ingredients::delete_unused_ingredients(&self.pool).await?;
@@ -179,6 +188,14 @@ mod tests {
     async fn each_cycle_deletes_the_tags_no_recipe_uses() {
         let pool = db::init_pool("sqlite::memory:").await.unwrap();
         db::run_migrations(&pool).await.unwrap();
+        let insert_ingredients =
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000)
+             INSERT INTO ingredients (name) SELECT ? || i FROM n";
+        sqlx::query(insert_ingredients)
+            .bind("a")
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO tags (name) VALUES ('left over')")
             .execute(&pool)
             .await
@@ -194,6 +211,19 @@ mod tests {
         })
         .unwrap();
         let scheduler = Arc::new(Scheduler::new(pool.clone(), Arc::new(crawler), 3600));
+
+        // Unused ingredients are only cleaned up once there are many.
+        let count = || db::ingredients::count_ingredients(&pool);
+        scheduler.cleanup_unused_ingredients().await.unwrap();
+        assert_eq!(count().await.unwrap(), 10_000);
+        sqlx::query(insert_ingredients)
+            .bind("b")
+            .execute(&pool)
+            .await
+            .unwrap();
+        scheduler.cleanup_unused_ingredients().await.unwrap();
+        assert_eq!(count().await.unwrap(), 0);
+
         let handle = scheduler.start();
 
         let cleaned = tokio::time::timeout(Duration::from_secs(10), async {

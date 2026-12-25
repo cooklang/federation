@@ -15,6 +15,12 @@ pub struct GitHubConfig {
     /// Maximum file size to download (in bytes)
     pub max_file_size_bytes: u64,
 
+    /// Most `.cook` files indexed per repository. Further ones are left out.
+    pub max_files_per_repo: usize,
+
+    /// Most bytes of `.cook` files indexed per repository
+    pub max_bytes_per_repo: u64,
+
     /// Recipe processing concurrency (default: 10)
     pub recipe_concurrency: usize,
 
@@ -26,6 +32,9 @@ pub struct GitHubConfig {
 }
 
 pub const DEFAULT_API_BASE_URL: &str = "https://api.github.com";
+/// The largest repository in the federation has under 2,000 recipes in 2 MB.
+const DEFAULT_MAX_FILES_PER_REPO: usize = 5_000;
+const DEFAULT_MAX_BYTES_PER_REPO: u64 = 20 * 1024 * 1024;
 pub const DEFAULT_RAW_BASE_URL: &str = "https://raw.githubusercontent.com";
 
 impl GitHubConfig {
@@ -45,6 +54,8 @@ impl GitHubConfig {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(1_048_576), // 1MB
+            max_files_per_repo: DEFAULT_MAX_FILES_PER_REPO,
+            max_bytes_per_repo: DEFAULT_MAX_BYTES_PER_REPO,
             recipe_concurrency: env::var("RECIPE_CONCURRENCY")
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -78,6 +89,8 @@ impl Default for GitHubConfig {
             update_interval_secs: 21600, // 6 hours
             rate_limit_buffer: 500,
             max_file_size_bytes: 1_048_576, // 1MB
+            max_files_per_repo: DEFAULT_MAX_FILES_PER_REPO,
+            max_bytes_per_repo: DEFAULT_MAX_BYTES_PER_REPO,
             recipe_concurrency: 10,
             api_base_url: DEFAULT_API_BASE_URL.to_string(),
             raw_base_url: DEFAULT_RAW_BASE_URL.to_string(),

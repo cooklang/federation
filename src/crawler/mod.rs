@@ -6,7 +6,7 @@ pub mod parser;
 pub mod scheduler;
 
 use crate::config::CrawlerConfig;
-use crate::db::{self, models::*, DbPool};
+use crate::db::{self, models::*, recipes::FeedUsage, DbPool};
 use crate::error::{Error, Result};
 use crate::indexer::extras::reindex_recipes;
 use crate::indexer::recipe_facts::{allowed_difficulty, RecipeFacts};
@@ -17,8 +17,21 @@ use fetcher::{http_date, FetchOutcome, Fetcher, RateLimiter};
 use parser::{parse_feed, ParsedEntry};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
+
+/// Time one crawl may spend on a feed's entries. The next crawl continues with
+/// the rest. Long enough for a new feed with thousands of recipes at the
+/// default rate of one request per second.
+const MAX_CRAWL_TIME: Duration = Duration::from_secs(3600);
+
+/// Most recipes kept for one feed, and most bytes of content. The largest feed
+/// has under 2,000 recipes in 2 MB.
+const MAX_FEED_USAGE: FeedUsage = FeedUsage {
+    recipes: 10_000,
+    content_bytes: 50 * 1024 * 1024,
+};
 
 /// Result of processing a single feed entry
 #[derive(Debug)]
@@ -162,20 +175,6 @@ impl Crawler {
             }
         };
 
-        // Update feed metadata
-        let last_modified = fetch_result
-            .last_modified
-            .and_then(|s| chrono::DateTime::parse_from_rfc2822(&s).ok())
-            .map(|dt| dt.with_timezone(&chrono::Utc));
-
-        db::feeds::update_feed_fetch_info(
-            pool,
-            feed.id,
-            fetch_result.etag.as_deref(),
-            last_modified,
-        )
-        .await?;
-
         // Update feed title and author if not set
         // Note: Using parameterized queries with bind() which are safe from SQL injection
         if feed.title.is_none() {
@@ -204,7 +203,17 @@ impl Crawler {
 
         let mut changed_recipe_ids = Vec::new();
 
+        let started = Instant::now();
+        let mut finished = true;
+
         for entry in parsed_feed.entries {
+            // An entry can take minutes when its host is slow, and the other
+            // feeds are waiting.
+            if started.elapsed() > MAX_CRAWL_TIME {
+                warn!("Stopping the crawl of {}: it takes too long", feed_url);
+                finished = false;
+                break;
+            }
             match self.process_entry(pool, feed.id, &entry).await {
                 Ok(ProcessResult::New(recipe_id)) => {
                     new_recipes += 1;
@@ -223,6 +232,21 @@ impl Crawler {
         }
 
         self.index_changed_recipes(pool, &changed_recipe_ids).await;
+
+        // Remember this version of the feed only now that its entries are
+        // processed. Otherwise an interrupted crawl would not be resumed: the
+        // server would answer the next request with "not modified".
+        let last_modified = fetch_result
+            .last_modified
+            .and_then(|s| chrono::DateTime::parse_from_rfc2822(&s).ok())
+            .map(|dt| dt.with_timezone(&chrono::Utc));
+
+        let (etag, last_modified) = if finished {
+            (fetch_result.etag.as_deref(), last_modified)
+        } else {
+            (None, None)
+        };
+        db::feeds::update_feed_fetch_info(pool, feed.id, etag, last_modified).await?;
 
         // Mark feed as active (reset error count)
         db::feeds::update_feed_status(pool, feed.id, "active", 0, None).await?;
@@ -479,6 +503,21 @@ async fn store_entry(
         (content, hash, parsed)
     })
     .await?;
+
+    // Nothing removes a feed's recipes, so what it may add is limited in total.
+    // An update that does not grow a recipe is always possible.
+    let usage = db::recipes::feed_usage(pool, feed_id).await?;
+    let stored = |recipe: &Recipe| recipe.content.as_ref().map_or(0, String::len);
+    let growth = content.as_ref().map_or(0, String::len) as i64
+        - existing_recipe.as_ref().map_or(0, stored) as i64;
+    if (existing_recipe.is_none() && usage.recipes >= MAX_FEED_USAGE.recipes)
+        || (growth > 0 && usage.content_bytes + growth > MAX_FEED_USAGE.content_bytes)
+    {
+        return Err(Error::Validation(format!(
+            "the feed is at its limit of {} recipes or {} bytes",
+            MAX_FEED_USAGE.recipes, MAX_FEED_USAGE.content_bytes
+        )));
+    }
 
     let locale = parsed_content
         .as_ref()
@@ -1119,6 +1158,49 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(by_id.iter().map(|r| r.id).collect::<Vec<_>>(), ids);
+    }
+
+    #[tokio::test]
+    async fn a_feed_can_only_fill_its_share_of_the_database() {
+        let (pool, recipe_id) = seeded_pool().await;
+        let stored = db::recipes::get_recipe(&pool, recipe_id).await.unwrap();
+        let feed_id = stored.feed_id;
+        let entry = entry_with(crate::crawler::parser::RecipeMetadata::default());
+        let store = |existing: Option<Recipe>, content: String| {
+            let (pool, entry) = (pool.clone(), entry.clone());
+            async move {
+                let url = "https://example.com/new.cook";
+                store_entry(&pool, feed_id, &entry, url, existing, fetched(&content)).await
+            }
+        };
+
+        // Full by size: nothing may grow, but a recipe may still get shorter.
+        let limit = MAX_FEED_USAGE.content_bytes as usize;
+        db::recipes::update_recipe_content(&pool, recipe_id, &"a".repeat(limit))
+            .await
+            .unwrap();
+        let stored = db::recipes::get_recipe(&pool, recipe_id).await.unwrap();
+        assert!(store(None, "Stir.\n".to_string()).await.is_err());
+        assert!(store(Some(stored), "Stir.\n".to_string()).await.is_ok());
+
+        // Full by count: no new recipe, but updates go on.
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+             INSERT INTO recipes (feed_id, external_id, title, enclosure_url)
+             SELECT ?, 'n' || i, 't', 'u' FROM n",
+        )
+        .bind(MAX_FEED_USAGE.recipes - 1)
+        .bind(feed_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let usage = db::recipes::feed_usage(&pool, feed_id).await.unwrap();
+        assert_eq!(usage.recipes, MAX_FEED_USAGE.recipes);
+        let stored = db::recipes::get_recipe(&pool, recipe_id).await.unwrap();
+        assert!(store(None, "Stir.\n".to_string()).await.is_err());
+        assert!(store(Some(stored), "Stir well.\n".to_string())
+            .await
+            .is_ok());
     }
 
     #[tokio::test]

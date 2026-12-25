@@ -6,6 +6,7 @@ use axum::{
 };
 use serde::{Deserialize, Deserializer};
 use std::collections::HashMap;
+use std::sync::LazyLock;
 use tokio::sync::Semaphore;
 
 use crate::{
@@ -14,9 +15,10 @@ use crate::{
     api::query::ValidatedQuery,
     db::{self, models::Recipe},
     error::Error,
+    indexer::cooklang_parser::parse_recipe_for_view,
     indexer::filters::{normalize_difficulty, SortOrder},
     indexer::search::{SearchQuery, SearchResults},
-    utils::limits,
+    utils::{limits, run_blocking},
     Result,
 };
 
@@ -459,6 +461,11 @@ pub struct FeedData {
     pub author: String,
 }
 
+/// Recipes parsed for their pages at the same time: one per CPU core.
+static PAGE_PARSES: LazyLock<Semaphore> = LazyLock::new(|| {
+    Semaphore::new(std::thread::available_parallelism().map_or(2, |cores| cores.get()))
+});
+
 /// GET /recipes/:id - Recipe detail page
 pub async fn recipe_detail(
     State(state): State<AppState>,
@@ -474,10 +481,19 @@ pub async fn recipe_detail(
     let tags = db::tags::get_tags_for_recipe(&state.pool, id).await?;
 
     // Parse recipe content on-the-fly - all recipe data comes from here!
-    let parsed_recipe = recipe
-        .content
-        .as_ref()
-        .and_then(|content| crate::indexer::cooklang_parser::parse_recipe_for_view(content).ok());
+    let parsed_recipe = match recipe.content {
+        Some(content) => {
+            let _turn = PAGE_PARSES
+                .acquire()
+                .await
+                .map_err(|e| Error::Internal(format!("Page parsing closed: {e}")))?;
+            // A recipe the parser fails on is shown without its steps.
+            run_blocking(move || parse_recipe_for_view(&content).ok())
+                .await
+                .unwrap_or_default()
+        }
+        None => None,
+    };
 
     // Extract everything from parsed recipe (like cookcli does)
     let (parsed_sections, ingredients, cookware, metadata) = if let Some(ref parsed) = parsed_recipe

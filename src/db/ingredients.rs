@@ -134,6 +134,19 @@ pub async fn store_parsed_ingredients(
     Ok(())
 }
 
+/// Count ingredients that aren't associated with any recipes
+pub async fn count_unused_ingredients(pool: &DbPool) -> Result<i64> {
+    let (count,) = sqlx::query_as(
+        r#"
+        SELECT COUNT(*) FROM ingredients
+        WHERE id NOT IN (SELECT ingredient_id FROM recipe_ingredients)
+        "#,
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(count)
+}
+
 /// Delete ingredients that aren't associated with any recipes
 pub async fn delete_unused_ingredients(pool: &DbPool) -> Result<i64> {
     let result = sqlx::query(

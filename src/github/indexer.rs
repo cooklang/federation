@@ -1,4 +1,4 @@
-use crate::github::{client::GitHubClient, config::GitHubConfig};
+use crate::github::{client::GitHubClient, config::GitHubConfig, models::TreeEntry};
 use crate::indexer::recipe_facts::RecipeFacts;
 use crate::utils::{resolve_image_url, run_blocking};
 use crate::{
@@ -172,16 +172,35 @@ impl GitHubIndexer {
             )
             .await?;
 
-        // Find all .cook files and collect them into owned data
-        let cook_files: Vec<(String, String)> = tree
+        // Every .cook file, for finding out below which recipes are gone
+        let cook_paths: HashSet<String> = tree
             .tree
             .iter()
-            .filter(|entry| entry.entry_type == "blob" && entry.path.ends_with(".cook"))
-            .map(|entry| (entry.path.clone(), entry.sha.clone()))
+            .filter(|entry| is_cook_file(entry))
+            .map(|entry| entry.path.clone())
             .collect();
+        let images: Arc<HashSet<String>> = Arc::new(
+            tree.tree
+                .iter()
+                .map(|entry| &entry.path)
+                .filter(|path| IMAGE_EXTENSIONS.iter().any(|ext| path.ends_with(ext)))
+                .cloned()
+                .collect(),
+        );
+
+        // The files to index, as owned data
+        let cook_files = self.files_to_index(&tree.tree);
+        if cook_files.len() < cook_paths.len() {
+            warn!(
+                "Leaving out {} of {} .cook files in {}/{}: too large or too many",
+                cook_paths.len() - cook_files.len(),
+                cook_paths.len(),
+                github_feed.owner,
+                github_feed.repo_name
+            );
+        }
 
         let total_recipes = cook_files.len();
-        let cook_paths: Vec<String> = cook_files.iter().map(|(path, _)| path.clone()).collect();
         info!(
             "Found {} .cook files in {}/{} - Processing with concurrency {}",
             total_recipes, github_feed.owner, github_feed.repo_name, self.config.recipe_concurrency
@@ -190,19 +209,16 @@ impl GitHubIndexer {
         // Start timing
         let start = Instant::now();
 
-        // Clone tree entries for parallel processing
-        let tree_entries = tree.tree.clone();
-
         // Process recipes in parallel
         let concurrency = self.config.recipe_concurrency;
         let results: Vec<_> = stream::iter(cook_files)
             .map(|(path, sha)| {
                 let indexer = self.clone();
                 let github_feed = github_feed.clone();
-                let tree_entries = tree_entries.clone();
+                let images = Arc::clone(&images);
                 async move {
                     indexer
-                        .index_recipe(&github_feed, &path, &sha, &tree_entries)
+                        .index_recipe(&github_feed, &path, &sha, &images)
                         .await
                 }
             })
@@ -228,11 +244,10 @@ impl GitHubIndexer {
         }
 
         // Files that left the repository take their recipes with them.
-        let current_paths: HashSet<&str> = cook_paths.iter().map(String::as_str).collect();
         let stale: Vec<_> = db::github::list_github_recipes_by_feed(&self.pool, github_feed_id)
             .await?
             .into_iter()
-            .filter(|r| !current_paths.contains(r.file_path.as_str()))
+            .filter(|r| !cook_paths.contains(&r.file_path))
             .collect();
 
         // Files that left the repository leave the index and the database.
@@ -293,7 +308,7 @@ impl GitHubIndexer {
         github_feed: &crate::db::models::GitHubFeed,
         file_path: &str,
         file_sha: &str,
-        tree_entries: &[crate::github::models::TreeEntry],
+        images: &HashSet<String>,
     ) -> Result<Option<i64>> {
         debug!("Indexing recipe: {}", file_path);
 
@@ -356,7 +371,7 @@ impl GitHubIndexer {
         // Look for image with the same name (sibling file) as fallback
         let sibling_image_url = Self::find_recipe_image(
             file_path,
-            tree_entries,
+            images,
             &github_feed.owner,
             &github_feed.repo_name,
             &github_feed.default_branch,
@@ -529,10 +544,27 @@ impl GitHubIndexer {
         self.client.get_rate_limit_status().await
     }
 
+    /// The path and SHA of the `.cook` files to index: none larger than the
+    /// file size limit, and only as many as fit the limits per repository.
+    /// Sizes come from the listing, before anything is downloaded.
+    fn files_to_index(&self, tree: &[TreeEntry]) -> Vec<(String, String)> {
+        let mut bytes = 0;
+        tree.iter()
+            .filter(|entry| is_cook_file(entry))
+            .filter(|entry| entry.size.unwrap_or(0) <= self.config.max_file_size_bytes)
+            .take(self.config.max_files_per_repo)
+            .take_while(|entry| {
+                bytes += entry.size.unwrap_or(0);
+                bytes <= self.config.max_bytes_per_repo
+            })
+            .map(|entry| (entry.path.clone(), entry.sha.clone()))
+            .collect()
+    }
+
     /// Find an image file for a recipe by looking for files with the same name
     fn find_recipe_image(
         recipe_path: &str,
-        tree_entries: &[crate::github::models::TreeEntry],
+        images: &HashSet<String>,
         owner: &str,
         repo: &str,
         branch: &str,
@@ -540,13 +572,10 @@ impl GitHubIndexer {
         // Get the base path and filename without .cook extension
         let recipe_base = recipe_path.strip_suffix(".cook")?;
 
-        // Common image extensions
-        let image_exts = [".jpg", ".jpeg", ".png", ".webp", ".gif"];
-
         // Look for matching image files
-        for ext in &image_exts {
+        for ext in IMAGE_EXTENSIONS {
             let image_path = format!("{recipe_base}{ext}");
-            if tree_entries.iter().any(|entry| entry.path == image_path) {
+            if images.contains(&image_path) {
                 // Return raw.githubusercontent.com URL
                 return Some(format!(
                     "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{image_path}"
@@ -556,6 +585,13 @@ impl GitHubIndexer {
 
         None
     }
+}
+
+/// Extensions of the image files looked for next to a recipe
+const IMAGE_EXTENSIONS: [&str; 5] = [".jpg", ".jpeg", ".png", ".webp", ".gif"];
+
+fn is_cook_file(entry: &TreeEntry) -> bool {
+    entry.entry_type == "blob" && entry.path.ends_with(".cook")
 }
 
 /// The title of a GitHub recipe: a declared `title:` wins; otherwise something

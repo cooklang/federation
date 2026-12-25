@@ -3,6 +3,7 @@ use crate::github::{
     models::{Commit, FileContent, Reference, Repository, Tree},
     rate_limiter::RateLimiter,
 };
+use crate::utils::safe_http;
 use crate::{Error, Result};
 use reqwest::{header, Client, StatusCode};
 use tracing::{debug, error};
@@ -173,10 +174,8 @@ impl GitHubClient {
             }
         }
 
-        response
-            .text()
-            .await
-            .map_err(|e| Error::Internal(format!("Failed to read file content: {e}")))
+        // The header can be missing, so the limit also holds while reading.
+        safe_http::read_text(response, self.config.max_file_size_bytes as usize).await
     }
 
     /// Get current rate limit status

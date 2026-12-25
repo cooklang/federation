@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_yaml::Value as YamlValue;
 
 use crate::db::tags::cap_tags;
+use crate::indexer::parse_limits;
 use crate::indexer::recipe_facts::RecipeFacts;
 use tracing::{debug, warn};
 
@@ -218,6 +219,8 @@ pub fn parse_recipe_for_view(content: &str) -> Result<ParsedRecipeData> {
 
 fn parse(content: &str, log_warnings: bool) -> Result<ParsedRecipeData> {
     debug!("Parsing Cooklang recipe with cooklang library");
+
+    parse_limits::check(content)?;
 
     // Create parser with basic extensions
     let parser = CooklangParser::new(Extensions::empty(), Converter::default());
@@ -649,14 +652,13 @@ locale: de
         }
     }
 
-    /// Every way to write a tag list, with far more tags than are kept. If
-    /// cooklang compared them all with each other, this would not finish in
-    /// any reasonable time.
+    /// Every way to write a tag list, with about as many tags as fit into the
+    /// largest front matter that is parsed.
     #[test]
     fn a_huge_tag_list_is_capped_while_parsing() {
         use crate::db::tags::MAX_TAGS_PER_RECIPE;
 
-        let tags: Vec<String> = (0..200_000).map(|i| format!("t{i}")).collect();
+        let tags: Vec<String> = (0..14_000).map(|i| format!("t{i}")).collect();
         let list = tags.join(", ");
         let first = &tags[..MAX_TAGS_PER_RECIPE];
 

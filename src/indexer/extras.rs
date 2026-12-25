@@ -3,7 +3,9 @@
 
 use crate::db::{self, models::Recipe, DbPool};
 use crate::error::{Error, Result};
+use crate::indexer::plain_text::instructions_text;
 use crate::indexer::search::SearchIndex;
+use crate::utils::run_blocking;
 
 /// Everything indexed alongside a recipe row that comes from other tables:
 /// its GitHub file path, tag and ingredient names, and its feed's title.
@@ -43,9 +45,9 @@ impl IndexExtras {
 }
 
 /// (Re)index the given recipes with their tags, ingredients, file path and
-/// feed title, then commit once. All database reads happen before the writer
-/// is taken, so the writer gate is held only for the index writes.
-/// Returns the number of recipes indexed.
+/// feed title, then commit once. Recipes are loaded one at a time, because a
+/// first crawl can bring thousands of large ones, and parsed on a blocking
+/// thread. Returns the number of recipes indexed.
 pub async fn reindex_recipes(
     pool: &DbPool,
     search_index: &SearchIndex,
@@ -55,20 +57,25 @@ pub async fn reindex_recipes(
         return Ok(0);
     }
 
-    let mut documents = Vec::with_capacity(recipe_ids.len());
-    for &recipe_id in recipe_ids {
-        let recipe = db::recipes::get_recipe(pool, recipe_id).await?;
-        let extras = IndexExtras::load(pool, &recipe).await?;
-        documents.push((recipe, extras));
-    }
-
     let mut writer = search_index.locked_writer().await?;
-    let written = documents
-        .iter()
-        .try_for_each(|(recipe, extras)| {
-            search_index.index_recipe_full(&mut writer, recipe, extras)
-        })
-        .and_then(|()| search_index.commit(&mut writer));
+    let written = async {
+        for &recipe_id in recipe_ids {
+            let mut recipe = db::recipes::get_recipe(pool, recipe_id).await?;
+            let extras = IndexExtras::load(pool, &recipe).await?;
+            let instructions = match recipe.content.take() {
+                // One recipe that cannot be rendered must not keep the others
+                // out of the index.
+                Some(content) => run_blocking(move || instructions_text(&content))
+                    .await
+                    .map_err(|e| tracing::warn!("Indexing recipe {recipe_id} by title only: {e}"))
+                    .ok(),
+                None => None,
+            };
+            search_index.index_recipe_text(&mut writer, &recipe, &extras, instructions)?;
+        }
+        search_index.commit(&mut writer)
+    }
+    .await;
     if let Err(e) = written {
         // Discard this batch's pending deletes/adds explicitly so a partial
         // batch is never committed by a later writer.
@@ -78,5 +85,5 @@ pub async fn reindex_recipes(
         return Err(e);
     }
 
-    Ok(documents.len())
+    Ok(recipe_ids.len())
 }
