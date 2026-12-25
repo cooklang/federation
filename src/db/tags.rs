@@ -1,49 +1,27 @@
 use crate::db::{models::Tag, DbPool};
 use crate::error::Result;
 
-/// Get or create a tag by name
-pub async fn get_or_create_tag(pool: &DbPool, name: &str) -> Result<Tag> {
-    // Normalize tag name (lowercase, trim)
-    let normalized = name.trim().to_lowercase();
+/// Most tags kept for one recipe.
+pub const MAX_TAGS_PER_RECIPE: usize = 50;
 
-    // Try to find existing tag
-    let existing = sqlx::query_as::<_, Tag>("SELECT * FROM tags WHERE name = ?")
-        .bind(&normalized)
-        .fetch_optional(pool)
-        .await?;
+/// Longest tag kept, in characters.
+pub const MAX_TAG_CHARS: usize = 64;
 
-    if let Some(tag) = existing {
-        Ok(tag)
-    } else {
-        // Create new tag
-        let tag = sqlx::query_as::<_, Tag>("INSERT INTO tags (name) VALUES (?) RETURNING *")
-            .bind(&normalized)
-            .fetch_one(pool)
-            .await?;
-
-        Ok(tag)
+/// The first [`MAX_TAGS_PER_RECIPE`] distinct tags, leaving out any longer than
+/// [`MAX_TAG_CHARS`]. Tags come from publishers, who can list any number of them.
+pub fn cap_tags<T: AsRef<str>>(tags: impl IntoIterator<Item = T>) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for tag in tags {
+        let tag = tag.as_ref();
+        if tag.chars().count() > MAX_TAG_CHARS || kept.iter().any(|k| k == tag) {
+            continue;
+        }
+        kept.push(tag.to_string());
+        if kept.len() == MAX_TAGS_PER_RECIPE {
+            break;
+        }
     }
-}
-
-/// Add tag to recipe
-pub async fn add_recipe_tag(pool: &DbPool, recipe_id: i64, tag_id: i64) -> Result<()> {
-    sqlx::query("INSERT OR IGNORE INTO recipe_tags (recipe_id, tag_id) VALUES (?, ?)")
-        .bind(recipe_id)
-        .bind(tag_id)
-        .execute(pool)
-        .await?;
-
-    Ok(())
-}
-
-/// Add multiple tags to recipe
-pub async fn add_recipe_tags(pool: &DbPool, recipe_id: i64, tag_names: &[String]) -> Result<()> {
-    for tag_name in tag_names {
-        let tag = get_or_create_tag(pool, tag_name).await?;
-        add_recipe_tag(pool, recipe_id, tag.id).await?;
-    }
-
-    Ok(())
+    kept
 }
 
 /// Get tags for a recipe
@@ -128,16 +106,6 @@ pub async fn count_tags(pool: &DbPool) -> Result<i64> {
     Ok(count.0)
 }
 
-/// Remove all tags from a recipe
-pub async fn clear_recipe_tags(pool: &DbPool, recipe_id: i64) -> Result<()> {
-    sqlx::query("DELETE FROM recipe_tags WHERE recipe_id = ?")
-        .bind(recipe_id)
-        .execute(pool)
-        .await?;
-
-    Ok(())
-}
-
 /// Get all tags with usage count
 pub async fn get_tags_with_count(pool: &DbPool) -> Result<Vec<(String, i64)>> {
     let tags: Vec<(String, i64)> = sqlx::query_as(
@@ -155,13 +123,35 @@ pub async fn get_tags_with_count(pool: &DbPool) -> Result<Vec<(String, i64)>> {
     Ok(tags)
 }
 
-/// Set recipe tags (replaces existing tags)
+/// Set recipe tags (replaces existing tags), normalized to trimmed lowercase
+/// and limited by [`cap_tags`]. This is the only place tags are written.
 pub async fn set_recipe_tags(pool: &DbPool, recipe_id: i64, tag_names: &[String]) -> Result<()> {
-    // Clear existing tags
-    clear_recipe_tags(pool, recipe_id).await?;
+    let names = cap_tags(tag_names.iter().map(|name| name.trim().to_lowercase()));
 
-    // Add new tags
-    add_recipe_tags(pool, recipe_id, tag_names).await?;
+    // In one transaction, so `delete_unused_tags` never sees a new tag before
+    // the recipe is linked to it.
+    let mut tx = pool.begin().await?;
+
+    sqlx::query("DELETE FROM recipe_tags WHERE recipe_id = ?")
+        .bind(recipe_id)
+        .execute(&mut *tx)
+        .await?;
+
+    for name in &names {
+        sqlx::query("INSERT OR IGNORE INTO tags (name) VALUES (?)")
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO recipe_tags (recipe_id, tag_id) SELECT ?, id FROM tags WHERE name = ?",
+        )
+        .bind(recipe_id)
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
 
     Ok(())
 }
@@ -212,8 +202,7 @@ mod tests {
     use crate::db::{feeds, init_pool, recipes, run_migrations};
     use chrono::Utc;
 
-    #[tokio::test]
-    async fn test_tags() {
+    async fn pool_with_recipe() -> (DbPool, i64) {
         let pool = init_pool("sqlite::memory:").await.unwrap();
         run_migrations(&pool).await.unwrap();
 
@@ -255,21 +244,69 @@ mod tests {
         .await
         .unwrap();
 
+        (pool, recipe.id)
+    }
+
+    #[tokio::test]
+    async fn test_tags() {
+        let (pool, recipe_id) = pool_with_recipe().await;
+
         // Add tags
-        add_recipe_tags(
+        set_recipe_tags(
             &pool,
-            recipe.id,
+            recipe_id,
             &["dessert".to_string(), "cookies".to_string()],
         )
         .await
         .unwrap();
 
         // Get tags
-        let tags = get_recipe_tags(&pool, recipe.id).await.unwrap();
+        let tags = get_recipe_tags(&pool, recipe_id).await.unwrap();
         assert_eq!(tags.len(), 2);
 
         // Tags should be normalized
         assert!(tags.iter().any(|t| t.name == "dessert"));
         assert!(tags.iter().any(|t| t.name == "cookies"));
+    }
+
+    #[tokio::test]
+    async fn stored_tags_are_capped_in_number_and_length() {
+        let (pool, recipe_id) = pool_with_recipe().await;
+
+        // Characters are counted, not bytes: "é" is two bytes.
+        let longest = "é".repeat(MAX_TAG_CHARS);
+        let mut names = vec![
+            "é".repeat(MAX_TAG_CHARS + 1),
+            longest.clone(),
+            " Soup ".to_string(),
+            "soup".to_string(),
+        ];
+        names.extend((0..100_000).map(|i| format!("tag{i}")));
+        set_recipe_tags(&pool, recipe_id, &names).await.unwrap();
+
+        let mut expected = vec![longest, "soup".to_string()];
+        expected.extend((0..MAX_TAGS_PER_RECIPE - 2).map(|i| format!("tag{i}")));
+        expected.sort();
+        assert_eq!(
+            get_tags_for_recipe(&pool, recipe_id).await.unwrap(),
+            expected
+        );
+        // Nothing beyond the cap reaches the `tags` table either.
+        assert_eq!(count_tags(&pool).await.unwrap(), expected.len() as i64);
+    }
+
+    #[tokio::test]
+    async fn setting_tags_replaces_the_old_ones() {
+        let (pool, recipe_id) = pool_with_recipe().await;
+
+        for names in [["dessert", "quick"], ["quick", "vegan"]] {
+            set_recipe_tags(&pool, recipe_id, &names.map(String::from))
+                .await
+                .unwrap();
+            assert_eq!(get_tags_for_recipe(&pool, recipe_id).await.unwrap(), names);
+        }
+
+        assert_eq!(delete_unused_tags(&pool).await.unwrap(), 1);
+        assert_eq!(count_tags(&pool).await.unwrap(), 2);
     }
 }

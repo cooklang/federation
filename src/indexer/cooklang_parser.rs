@@ -1,8 +1,12 @@
 // Cooklang parser integration for recipe parsing and structured data extraction
 use anyhow::{Context, Result};
-use cooklang::{Content, Converter, CooklangParser, Extensions, Item};
+use cooklang::analysis::{CheckOptions, CheckResult};
+use cooklang::metadata::{CooklangValueExt, StdKey};
+use cooklang::{Content, Converter, CooklangParser, Extensions, Item, ParseOptions};
 use serde::{Deserialize, Serialize};
+use serde_yaml::Value as YamlValue;
 
+use crate::db::tags::cap_tags;
 use crate::indexer::recipe_facts::RecipeFacts;
 use tracing::{debug, warn};
 
@@ -148,20 +152,83 @@ fn format_quantity(value: &cooklang::Value) -> Option<String> {
     }
 }
 
+/// The tags in a `tags` metadata value (a comma separated string, or a list of
+/// strings and numbers), limited by [`cap_tags`]. `None` if it is neither.
+///
+/// Use this instead of cooklang's `Metadata::tags`, which compares every tag
+/// with every other one, so a long enough list blocks the thread.
+fn capped_tags(value: &YamlValue) -> Option<Vec<String>> {
+    if let Some(list) = value.as_str() {
+        let tags = list.split(',').map(str::trim);
+        return Some(cap_tags(tags.filter(|tag| !tag.is_empty())));
+    }
+    let tags = value.as_string_list(",")?;
+    Some(cap_tags(tags.iter().filter(|tag| !tag.is_empty())))
+}
+
+/// Parse options that keep cooklang from running `Metadata::tags`' comparison
+/// (see [`capped_tags`]) as its check of the `tags` key. A value that is not a
+/// tag list still goes through that check, which rejects it with a warning
+/// before comparing anything.
+fn parse_options() -> ParseOptions<'static> {
+    ParseOptions {
+        metadata_validator: Some(Box::new(
+            |key: &YamlValue, value: &YamlValue, options: &mut CheckOptions| {
+                // Parsed rather than compared: `tag` is an alias of `tags`.
+                if let Some(Ok(StdKey::Tags)) = key.as_str().map(str::parse) {
+                    options.run_std_checks(capped_tags(value).is_none());
+                }
+                CheckResult::Ok
+            },
+        )),
+        ..ParseOptions::default()
+    }
+}
+
+/// How many parser warnings a log line quotes, and how much of each.
+/// Both the number of warnings and the text in them come from the recipe.
+const LOGGED_WARNINGS: usize = 3;
+const LOGGED_WARNING_CHARS: usize = 120;
+
+/// One bounded line for any number of parser warnings: the total and the first
+/// few messages, shortened.
+fn summarize_warnings<T: std::fmt::Display>(warnings: impl Iterator<Item = T>) -> Option<String> {
+    let mut count = 0;
+    let mut quoted = Vec::new();
+    for warning in warnings {
+        count += 1;
+        if quoted.len() < LOGGED_WARNINGS {
+            let message = warning.to_string();
+            quoted.push(format!("{message:.LOGGED_WARNING_CHARS$}"));
+        }
+    }
+    (count > 0).then(|| format!("{count} in total, first: {}", quoted.join("; ")))
+}
+
 /// Parse a Cooklang recipe string into structured data
 pub fn parse_recipe(content: &str) -> Result<ParsedRecipeData> {
+    parse(content, true)
+}
+
+/// [`parse_recipe`] without logging the parser's warnings, for page views:
+/// those parse the same recipe again on every request.
+pub fn parse_recipe_for_view(content: &str) -> Result<ParsedRecipeData> {
+    parse(content, false)
+}
+
+fn parse(content: &str, log_warnings: bool) -> Result<ParsedRecipeData> {
     debug!("Parsing Cooklang recipe with cooklang library");
 
     // Create parser with basic extensions
     let parser = CooklangParser::new(Extensions::empty(), Converter::default());
 
     // Parse the recipe
-    let parsed = parser.parse(content);
+    let parsed = parser.parse_with_options(content, parse_options());
 
     // Log warnings if any
-    if parsed.report().has_warnings() {
-        for warning in parsed.report().warnings() {
-            warn!("Recipe parsing warning: {}", warning);
+    if log_warnings {
+        if let Some(summary) = summarize_warnings(parsed.report().warnings()) {
+            warn!("Recipe parsing warnings: {}", summary);
         }
     }
 
@@ -173,9 +240,9 @@ pub fn parse_recipe(content: &str) -> Result<ParsedRecipeData> {
     // Extract metadata
     let meta = &recipe.metadata;
     let facts = RecipeFacts::from_metadata(meta, &Converter::default());
-    let tags: Vec<String> = meta
-        .tags()
-        .map(|tags_vec| tags_vec.iter().map(|t| t.to_string()).collect())
+    let tags = meta
+        .get(StdKey::Tags)
+        .and_then(capped_tags)
         .unwrap_or_default();
 
     // Normalized `lang` / `lang-REGION` if cooklang could parse the declared locale.
@@ -488,6 +555,21 @@ Heat in #oven{} for ~{20%minutes}.
     }
 
     #[test]
+    fn test_summarize_warnings_is_bounded() {
+        assert_eq!(summarize_warnings(std::iter::empty::<&str>()), None);
+        assert_eq!(
+            summarize_warnings(["a", "b"].iter()),
+            Some("2 in total, first: a; b".to_string())
+        );
+
+        // Many warnings, each quoting a huge multi-byte string from the recipe.
+        let huge = "é".repeat(100_000);
+        let summary = summarize_warnings(std::iter::repeat_n(&huge, 1_000)).unwrap();
+        assert!(summary.starts_with("1000 in total, first: é"));
+        assert!(summary.chars().count() < (LOGGED_WARNINGS + 1) * LOGGED_WARNING_CHARS);
+    }
+
+    #[test]
     fn test_format_quantity_fractions() {
         let half = cooklang::Value::Number(cooklang::quantity::Number::Regular(0.5));
         assert_eq!(format_quantity(&half), Some("½".to_string()));
@@ -542,6 +624,53 @@ locale: de
             .custom
             .iter()
             .any(|(k, v)| k == "locale" && v == "en-US"));
+    }
+
+    #[test]
+    fn tags_are_read_from_a_string_or_a_list() {
+        for (content, expected) in [
+            (
+                "---\ntags: Dessert, quick ,, Dessert\n---\nStir.\n",
+                vec!["Dessert", "quick"],
+            ),
+            (
+                "---\ntags: [Dessert, 30, \"\", Dessert]\n---\nStir.\n",
+                vec!["Dessert", "30"],
+            ),
+            (
+                ">> tags: Dessert, quick\n\nStir.\n",
+                vec!["Dessert", "quick"],
+            ),
+            ("---\ntags: [Dessert, [quick]]\n---\nStir.\n", vec![]),
+            ("---\ntags:\n---\nStir.\n", vec![]),
+        ] {
+            let metadata = parse_recipe(content).unwrap().metadata.unwrap();
+            assert_eq!(metadata.tags, expected, "{content}");
+        }
+    }
+
+    /// Every way to write a tag list, with far more tags than are kept. If
+    /// cooklang compared them all with each other, this would not finish in
+    /// any reasonable time.
+    #[test]
+    fn a_huge_tag_list_is_capped_while_parsing() {
+        use crate::db::tags::MAX_TAGS_PER_RECIPE;
+
+        let tags: Vec<String> = (0..200_000).map(|i| format!("t{i}")).collect();
+        let list = tags.join(", ");
+        let first = &tags[..MAX_TAGS_PER_RECIPE];
+
+        for (content, expected) in [
+            (format!("---\ntags: {list}\n---\nStir.\n"), first),
+            (format!("---\ntags: [{list}]\n---\nStir.\n"), first),
+            (format!(">> tags: {list}\n\nStir.\n"), first),
+            // Checked by cooklang like `tags`, though never read as tags.
+            (format!("---\ntag: [{list}]\n---\nStir.\n"), &[]),
+            (format!(">> tag: {list}\n\nStir.\n"), &[]),
+        ] {
+            let metadata = parse_recipe(&content).unwrap().metadata.unwrap();
+            assert_eq!(metadata.tags, expected, "{}", &content[..20]);
+        }
     }
 
     #[test]

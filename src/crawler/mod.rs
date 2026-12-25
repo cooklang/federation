@@ -316,8 +316,7 @@ impl Crawler {
             Some(recipe) => {
                 // Use conditional request with stored caching headers
                 let result = self
-                    .fetcher
-                    .fetch_with_conditions(
+                    .fetch_enclosure(
                         enclosure_url,
                         recipe.content_etag.as_deref(),
                         recipe
@@ -355,11 +354,7 @@ impl Crawler {
             }
             None => {
                 // New recipe, fetch without conditional headers
-                match self
-                    .fetcher
-                    .fetch_with_conditions(enclosure_url, None, None)
-                    .await
-                {
+                match self.fetch_enclosure(enclosure_url, None, None).await {
                     Ok(FetchOutcome::Fetched(fetched)) => {
                         (Some(fetched.content), fetched.etag, fetched.last_modified)
                     }
@@ -395,6 +390,21 @@ impl Crawler {
             },
         )
         .await
+    }
+
+    /// Fetch a `.cook` enclosure, refusing one larger than the smaller of the
+    /// maximum recipe size and the maximum feed size. The two are configured
+    /// independently, so either can be the smaller one.
+    async fn fetch_enclosure(
+        &self,
+        enclosure_url: &str,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+    ) -> Result<FetchOutcome> {
+        let max_size = self.config.max_recipe_size.min(self.config.max_feed_size);
+        self.fetcher
+            .fetch_with_limit(enclosure_url, etag, last_modified, max_size)
+            .await
     }
 
     async fn apply_rate_limit(&self, domain: &str) {
@@ -492,8 +502,7 @@ async fn store_entry(
 
             // Update tags
             if !entry.tags.is_empty() {
-                db::tags::clear_recipe_tags(pool, recipe.id).await?;
-                db::tags::add_recipe_tags(pool, recipe.id, &entry.tags).await?;
+                db::tags::set_recipe_tags(pool, recipe.id, &entry.tags).await?;
             }
 
             debug!("Updated recipe {}: {}", recipe.id, recipe.title);
@@ -538,8 +547,7 @@ async fn store_entry(
 
             // Add tags
             if !entry.tags.is_empty() {
-                db::tags::clear_recipe_tags(pool, recipe.id).await?;
-                db::tags::add_recipe_tags(pool, recipe.id, &entry.tags).await?;
+                db::tags::set_recipe_tags(pool, recipe.id, &entry.tags).await?;
             }
 
             debug!("Created new recipe {}: {}", recipe.id, recipe.title);
@@ -671,6 +679,91 @@ mod tests {
         }
     }
 
+    /// Serve a `.cook` file of `size` bytes from a loopback server and fetch it
+    /// as an enclosure, with these two limits configured.
+    async fn fetch_enclosure_of(
+        size: usize,
+        max_feed_size: usize,
+        max_recipe_size: usize,
+        chunked: bool,
+    ) -> Result<FetchOutcome> {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server.mock("GET", "/stew.cook");
+        let body = "a".repeat(size);
+        let mock = if chunked {
+            // No Content-Length, so only the check on the body can refuse it.
+            mock.with_chunked_body(move |w| w.write_all(body.as_bytes()))
+        } else {
+            mock.with_body(body)
+        };
+        let mock = mock.expect(1).create_async().await;
+
+        let crawler = Crawler::new(CrawlerConfig {
+            max_feed_size,
+            max_recipe_size,
+            ..test_config()
+        })
+        .unwrap();
+        let url = format!("http://{}/stew.cook", server.socket_address());
+        let result = crawler.fetch_enclosure(&url, None, None).await;
+
+        // A refusal must come from the size of the answer, not from a request
+        // that never reached the server.
+        mock.assert_async().await;
+        result
+    }
+
+    fn assert_refused_for_size(result: Result<FetchOutcome>) {
+        assert!(
+            matches!(&result, Err(Error::Validation(m)) if m.contains("exceeds maximum 1000")),
+            "expected a size refusal, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_enclosure_over_the_recipe_limit_is_refused() {
+        // Within the feed limit, so only the recipe limit refuses it.
+        assert_refused_for_size(fetch_enclosure_of(1500, 2000, 1000, false).await);
+        assert_refused_for_size(fetch_enclosure_of(1500, 2000, 1000, true).await);
+    }
+
+    #[tokio::test]
+    async fn an_enclosure_over_a_smaller_feed_limit_is_refused() {
+        // Within the recipe limit, so only the feed limit refuses it.
+        assert_refused_for_size(fetch_enclosure_of(1500, 1000, 2000, false).await);
+        assert_refused_for_size(fetch_enclosure_of(1500, 1000, 2000, true).await);
+    }
+
+    #[tokio::test]
+    async fn an_enclosure_within_both_limits_is_fetched() {
+        for (max_feed_size, max_recipe_size) in [(2000, 1000), (1000, 2000)] {
+            match fetch_enclosure_of(1000, max_feed_size, max_recipe_size, false).await {
+                Ok(FetchOutcome::Fetched(fetched)) => assert_eq!(fetched.content.len(), 1000),
+                other => panic!("expected the enclosure, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_feed_over_the_recipe_limit_is_still_fetched() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/feed.xml")
+            .with_body("a".repeat(1500))
+            .create_async()
+            .await;
+        let crawler = Crawler::new(CrawlerConfig {
+            max_feed_size: 2000,
+            max_recipe_size: 1000,
+            ..test_config()
+        })
+        .unwrap();
+
+        let url = format!("http://{}/feed.xml", server.socket_address());
+        let fetched = crawler.fetcher.fetch(&url).await.unwrap();
+        assert_eq!(fetched.content.len(), 1500);
+    }
+
     async fn seeded_pool() -> (DbPool, i64) {
         use crate::db::models::{NewFeed, NewRecipe};
 
@@ -711,7 +804,7 @@ mod tests {
         )
         .await
         .unwrap();
-        db::tags::add_recipe_tags(&pool, recipe.id, &["dessert".to_string()])
+        db::tags::set_recipe_tags(&pool, recipe.id, &["dessert".to_string()])
             .await
             .unwrap();
         (pool, recipe.id)

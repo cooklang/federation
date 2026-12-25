@@ -40,6 +40,12 @@ impl Scheduler {
                 if let Err(e) = self.process_feeds().await {
                     error!("Error processing feeds: {}", e);
                 }
+
+                // Publishers can bring new tag names on every crawl; without
+                // this the ones no recipe uses any more pile up.
+                if let Err(e) = self.cleanup_unused_tags().await {
+                    error!("Error cleaning up unused tags: {}", e);
+                }
             }
         })
     }
@@ -136,5 +142,42 @@ impl Scheduler {
         info!("Deleted {} unused ingredients", deleted);
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::CrawlerConfig;
+
+    #[tokio::test]
+    async fn each_cycle_deletes_the_tags_no_recipe_uses() {
+        let pool = db::init_pool("sqlite::memory:").await.unwrap();
+        db::run_migrations(&pool).await.unwrap();
+        sqlx::query("INSERT INTO tags (name) VALUES ('left over')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // No feeds, so the cycle makes no requests.
+        let crawler = Crawler::new(CrawlerConfig {
+            interval_seconds: 3600,
+            max_feed_size: 5_242_880,
+            max_recipe_size: 1_048_576,
+            rate_limit: 1,
+            user_agent: "TestBot/1.0".to_string(),
+        })
+        .unwrap();
+        let scheduler = Arc::new(Scheduler::new(pool.clone(), Arc::new(crawler), 3600));
+        let handle = scheduler.start();
+
+        let cleaned = tokio::time::timeout(Duration::from_secs(10), async {
+            while db::tags::count_tags(&pool).await.unwrap() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        handle.abort();
+        assert!(cleaned.is_ok(), "the unused tag was not deleted");
     }
 }

@@ -484,7 +484,7 @@ pub async fn recipe_detail(
     let parsed_recipe = recipe
         .content
         .as_ref()
-        .and_then(|content| crate::indexer::parse_cooklang_full(content).ok());
+        .and_then(|content| crate::indexer::cooklang_parser::parse_recipe_for_view(content).ok());
 
     // Extract everything from parsed recipe (like cookcli does)
     let (parsed_sections, ingredients, cookware, metadata) = if let Some(ref parsed) = parsed_recipe

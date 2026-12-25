@@ -335,6 +335,7 @@ impl SearchIndex {
         let parsed_query = if query.q.trim().is_empty() {
             Box::new(tantivy::query::AllQuery) as Box<dyn Query>
         } else {
+            check_query_bounds(&query.q)?;
             query_parser
                 .parse_query(&query.q)
                 .map_err(|e| Error::Validation(format!("Invalid query: {e}")))?
@@ -597,6 +598,51 @@ impl SearchIndex {
 
         Ok(())
     }
+}
+
+/// Most characters a free-text query accepts.
+const MAX_QUERY_CHARS: usize = 500;
+
+/// Most words a free-text query accepts. Each one becomes a search clause per
+/// default field, or a position to match in a phrase, so this bounds the work a
+/// single request can ask for.
+const MAX_QUERY_WORDS: usize = 50;
+
+/// Most `(` and `NOT` a free-text query accepts. Tantivy's parser recurses once
+/// for each of them with no depth limit of its own, and a stack overflow aborts
+/// the whole process instead of failing the request.
+const MAX_QUERY_NESTING: usize = 32;
+
+/// Reject a free-text query that is unsafe to hand to Tantivy's recursive
+/// parser, or too expensive to run. Both counts are taken over the raw text, so
+/// they can only overestimate what the parser sees:
+///
+/// - Every `(` and `NOT` counts, rather than the current depth. A `)` inside
+///   quotes does not close a group, so a running depth could be talked down
+///   while the parser keeps descending.
+/// - Words are split the way the index tokenizer splits them, because `a.b.c`
+///   has no spaces but searches for three words.
+fn check_query_bounds(q: &str) -> Result<()> {
+    if q.chars().count() > MAX_QUERY_CHARS {
+        return Err(Error::Validation(format!(
+            "Invalid query: at most {MAX_QUERY_CHARS} characters are accepted"
+        )));
+    }
+    if q.matches('(').count() + q.matches("NOT").count() > MAX_QUERY_NESTING {
+        return Err(Error::Validation(format!(
+            "Invalid query: at most {MAX_QUERY_NESTING} opening parentheses and NOT operators are accepted"
+        )));
+    }
+    let words = q
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .count();
+    if words > MAX_QUERY_WORDS {
+        return Err(Error::Validation(format!(
+            "Invalid query: at most {MAX_QUERY_WORDS} words are accepted"
+        )));
+    }
+    Ok(())
 }
 
 /// First stored string value of `field`, if any.
@@ -2044,5 +2090,102 @@ mod filter_tests {
             matches!(&err, Error::Validation(message) if message.contains("Invalid query")),
             "unexpected error: {err:?}"
         );
+    }
+
+    /// The validation message for a query that must be refused.
+    fn refusal(f: &Fixture, q: &str) -> String {
+        match f.index.search_with(
+            &query(q, None),
+            &SearchFilters::default(),
+            SortOrder::Relevance,
+            100,
+        ) {
+            Err(Error::Validation(message)) => message,
+            other => panic!("expected a validation error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nesting_up_to_the_limit_is_searched() {
+        let f = corpus();
+        let all = SearchFilters::default();
+        let n = MAX_QUERY_NESTING;
+
+        let groups = format!("{}lemon{}", "(".repeat(n), ")".repeat(n));
+        assert_eq!(ids(&f, &groups, None, &all), vec![2, 4]);
+
+        let field_groups = format!("{}lemon{}", "title:(".repeat(n), ")".repeat(n));
+        assert_eq!(ids(&f, &field_groups, None, &all), vec![2]);
+
+        // Parsed in full, then refused by Tantivy for only excluding terms.
+        let negations = format!("{}lemon", "NOT ".repeat(n));
+        assert!(refusal(&f, &negations).contains("Only excluding terms"));
+    }
+
+    #[test]
+    fn nesting_beyond_the_limit_is_a_validation_error() {
+        let f = corpus();
+        let n = MAX_QUERY_NESTING + 1;
+        for q in [
+            format!("{}lemon{}", "(".repeat(n), ")".repeat(n)),
+            "(".repeat(n),
+            format!("{}lemon", "NOT ".repeat(n)),
+            format!("{}lemon", "NOT\t".repeat(n)),
+            format!("{}lemon", "title:(".repeat(n)),
+            format!("{}lemon", "-(NOT ".repeat(n / 2 + 1)),
+            // A quoted `)` closes nothing, so it must not lower the count.
+            format!("{}lemon", "(\")\" ".repeat(n)),
+        ] {
+            assert!(refusal(&f, &q).contains("opening parentheses"), "{q}");
+        }
+    }
+
+    #[test]
+    fn an_overlong_query_is_a_validation_error() {
+        let f = corpus();
+        let all = SearchFilters::default();
+
+        // Exactly at the limit, counted in characters rather than bytes.
+        let longest = format!("lemon {}", "ä".repeat(MAX_QUERY_CHARS - 6));
+        assert_eq!(longest.chars().count(), MAX_QUERY_CHARS);
+        assert!(ids(&f, &longest, None, &all).is_empty());
+
+        for q in [
+            "a".repeat(MAX_QUERY_CHARS + 1),
+            "a ".repeat(MAX_QUERY_CHARS),
+            "(".repeat(60_000),
+            "NOT ".repeat(15_000),
+        ] {
+            assert!(refusal(&f, &q).contains("characters"));
+        }
+    }
+
+    #[test]
+    fn a_query_with_too_many_words_is_a_validation_error() {
+        let f = corpus();
+        let all = SearchFilters::default();
+        let n = MAX_QUERY_WORDS;
+
+        let most = vec!["lemon"; n].join(" ");
+        assert_eq!(ids(&f, &most, None, &all), vec![2, 4]);
+
+        for q in [
+            vec!["lemon"; n + 1].join(" "),
+            // One word to the query parser, but a phrase of n + 1 to the index.
+            vec!["a"; n + 1].join("."),
+            format!("\"{}\"~9", vec!["a"; n + 1].join(" ")),
+        ] {
+            assert!(refusal(&f, &q).contains("words"), "{q}");
+        }
+    }
+
+    #[test]
+    fn ordinary_operators_are_unaffected_by_the_limits() {
+        let f = corpus();
+        let all = SearchFilters::default();
+        let q = "(lemon OR garlic) -tags:dessert total_time:[0 TO 60]";
+        assert_eq!(ids(&f, q, None, &all), vec![2, 3]);
+        let q = "dinner NOT peanut";
+        assert_eq!(ids(&f, q, None, &all), vec![2]);
     }
 }

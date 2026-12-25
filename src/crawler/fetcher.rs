@@ -69,11 +69,24 @@ impl Fetcher {
         etag: Option<&str>,
         last_modified: Option<&str>,
     ) -> Result<FetchOutcome> {
+        self.fetch_with_limit(url, etag, last_modified, self.max_feed_size)
+            .await
+    }
+
+    /// Like [`Fetcher::fetch_with_conditions`], but refuses a body larger than
+    /// `max_size` bytes instead of one larger than the maximum feed size.
+    pub async fn fetch_with_limit(
+        &self,
+        url: &str,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+        max_size: usize,
+    ) -> Result<FetchOutcome> {
         let mut retries = 0;
         let mut backoff = self.initial_backoff;
 
         loop {
-            match self.fetch_once(url, etag, last_modified).await {
+            match self.fetch_once(url, etag, last_modified, max_size).await {
                 Ok(outcome) => return Ok(outcome),
                 Err(e) if retries < self.max_retries && Self::is_retryable(&e) => {
                     retries += 1;
@@ -94,6 +107,7 @@ impl Fetcher {
         url: &str,
         etag: Option<&str>,
         last_modified: Option<&str>,
+        max_size: usize,
     ) -> Result<FetchOutcome> {
         debug!("Fetching: {}", url);
 
@@ -166,16 +180,16 @@ impl Fetcher {
 
         // Check content length
         if let Some(content_length) = response.content_length() {
-            if content_length > self.max_feed_size as u64 {
+            if content_length > max_size as u64 {
                 return Err(Error::Validation(format!(
                     "Feed size {} exceeds maximum {}",
-                    content_length, self.max_feed_size
+                    content_length, max_size
                 )));
             }
         }
 
         // Read response body with size limit
-        let content = self.read_with_limit(response).await?;
+        let content = self.read_with_limit(response, max_size).await?;
 
         Ok(FetchOutcome::Fetched(FetchResult {
             content,
@@ -185,18 +199,29 @@ impl Fetcher {
         }))
     }
 
-    async fn read_with_limit(&self, response: Response) -> Result<String> {
-        let bytes = response.bytes().await?;
+    /// Read the body chunk by chunk and give up as soon as it passes the limit.
+    ///
+    /// A chunked response announces no length, so the limit has to hold while
+    /// the body arrives: a server may send for as long as the timeout allows.
+    async fn read_with_limit(&self, mut response: Response, max_size: usize) -> Result<String> {
+        let url = response.url().clone();
+        let mut bytes = Vec::new();
 
-        if bytes.len() > self.max_feed_size {
-            return Err(Error::Validation(format!(
-                "Feed size {} exceeds maximum {}",
-                bytes.len(),
-                self.max_feed_size
-            )));
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| e.with_url(url.clone()))?
+        {
+            if chunk.len() > max_size - bytes.len() {
+                return Err(Error::Validation(format!(
+                    "Feed size exceeds maximum {}",
+                    max_size
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
         }
 
-        let content = String::from_utf8(bytes.to_vec())
+        let content = String::from_utf8(bytes)
             .map_err(|e| Error::FeedParse(format!("Invalid UTF-8 in response: {e}")))?;
 
         Ok(content)

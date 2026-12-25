@@ -83,24 +83,14 @@ fn strip_markup(content: &str) -> String {
                 None => continue,
             }
         }
-        while let Some(start) = line.find("[-") {
-            match line[start..].find("-]") {
-                Some(len) => line.replace_range(start..start + len + 2, " "),
-                None => {
-                    line.truncate(start);
-                    in_block_comment = true;
-                }
-            }
+        let (mut line, unterminated) = blank_spans(&line, "[-", "-]");
+        if unterminated {
+            in_block_comment = true;
         }
         if let Some(comment) = line.find("--") {
             line.truncate(comment);
         }
-        while let Some(start) = line.find('{') {
-            match line[start..].find('}') {
-                Some(len) => line.replace_range(start..start + len + 1, " "),
-                None => line.truncate(start),
-            }
-        }
+        let (line, _) = blank_spans(&line, "{", "}");
         let cleaned: String = line
             .chars()
             .filter(|c| !matches!(c, '@' | '#' | '~'))
@@ -108,6 +98,30 @@ fn strip_markup(content: &str) -> String {
         push_line(&mut out, &cleaned);
     }
     out
+}
+
+/// Replaces each `open`...`close` span in `line` with a space. An unterminated
+/// span drops the rest of the line, and the returned flag is then `true`.
+///
+/// Feed content is untrusted and a line can be megabytes long, so this copies
+/// forward in a single pass: editing the line in place and searching it again
+/// from the start would be quadratic in the number of spans.
+fn blank_spans(line: &str, open: &str, close: &str) -> (String, bool) {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(start) = rest.find(open) {
+        out.push_str(&rest[..start]);
+        let span = &rest[start..];
+        match span.find(close) {
+            Some(len) => {
+                out.push(' ');
+                rest = &span[len + close.len()..];
+            }
+            None => return (out, true),
+        }
+    }
+    out.push_str(rest);
+    (out, false)
 }
 
 #[cfg(test)]
@@ -139,5 +153,31 @@ mod tests {
             "---\ntitle: X\n---\nAdd @sugar{1%cup} -- sweet\n[- note -]\nMix #pan{}.\n",
         );
         assert_eq!(text, "Add sugar\nMix pan .");
+    }
+
+    #[test]
+    fn fallback_handles_adjacent_nested_and_unterminated_spans() {
+        // `[-]` is a complete comment, and the first closer ends a span.
+        assert_eq!(strip_markup("a[-]b[- x -]c"), "a b c");
+        assert_eq!(strip_markup("a [- b [- c -] d -] e"), "a d -] e");
+        assert_eq!(strip_markup("a{b{c}d}e{}f"), "a d}e f");
+        // An unterminated block comment runs on to the closer on a later line,
+        // even when it opens behind a `--`.
+        assert_eq!(strip_markup("a [- b\nc\nd -] e"), "a\ne");
+        assert_eq!(strip_markup("a -- [- b\nc -] d"), "a\nd");
+        // `--` cuts the line before braces are matched.
+        assert_eq!(strip_markup("a { -- } b\nc"), "a\nc");
+        assert_eq!(strip_markup("é[- ü -]ñ{ö}ß"), "é ñ ß");
+    }
+
+    /// Over a million spans on one line: this only finishes in reasonable time
+    /// if a span does not cost a pass over the whole line.
+    #[test]
+    fn fallback_is_linear_in_the_length_of_a_line() {
+        let comments = format!("Stir.\n--{}\nServe.", "[-]".repeat(1_700_000));
+        assert_eq!(strip_markup(&comments), "Stir.\nServe.");
+
+        let braces = format!("Stir.\nMix{}well\nServe.", "{}".repeat(2_500_000));
+        assert_eq!(strip_markup(&braces), "Stir.\nMix well\nServe.");
     }
 }
