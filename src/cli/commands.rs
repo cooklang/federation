@@ -437,7 +437,8 @@ pub struct BackfillStats {
 /// content gets the full list (indexed, then written after the commit), so the
 /// ingredient filters apply to feed recipes crawled before the crawler stored
 /// ingredients, and to recipes whose import was interrupted. A recipe with any
-/// ingredient that is not in its content keeps its list.
+/// ingredient that is not in its content keeps its list. A GitHub recipe with
+/// no stored tags gets the ones its file declares.
 pub async fn backfill_locales(
     pool: &crate::db::DbPool,
     search_index: &crate::indexer::search::SearchIndex,
@@ -528,6 +529,17 @@ pub async fn backfill_locales(
             }
 
             let mut extras = crate::indexer::extras::IndexExtras::load(pool, &recipe).await?;
+
+            // The tags of a GitHub recipe come from its file only, so having
+            // none stored means that its import was interrupted.
+            let tags = parsed
+                .as_ref()
+                .and_then(|parsed| parsed.metadata.as_ref())
+                .map_or(&[][..], |metadata| &metadata.tags);
+            if extras.file_path.is_some() && extras.tags.is_empty() && !tags.is_empty() {
+                crate::db::tags::set_recipe_tags(pool, recipe.id, tags).await?;
+                extras.tags = crate::db::tags::get_tags_for_recipe(pool, recipe.id).await?;
+            }
 
             // Ingredients the row lacks come from the same parse, so the
             // ingredient filters apply to it. A stored list that is not just

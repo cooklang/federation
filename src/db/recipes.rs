@@ -559,6 +559,30 @@ pub async fn update_recipe_with_content(
     Ok(())
 }
 
+/// Remember which version of a feed entry and its file is stored. Until then
+/// the next crawl fetches the file again.
+pub async fn set_fetched_version(
+    pool: &DbPool,
+    recipe_id: i64,
+    content_etag: Option<&str>,
+    content_last_modified: Option<&chrono::DateTime<chrono::Utc>>,
+    feed_entry_updated: Option<&chrono::DateTime<chrono::Utc>>,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE recipes
+         SET content_etag = ?, content_last_modified = ?, feed_entry_updated = ?
+         WHERE id = ?",
+    )
+    .bind(content_etag)
+    .bind(content_last_modified)
+    .bind(feed_entry_updated)
+    .bind(recipe_id)
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
 /// Update just the feed_entry_updated timestamp (for skipped entries)
 pub async fn update_feed_entry_timestamp(
     pool: &DbPool,

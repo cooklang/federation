@@ -254,9 +254,9 @@ Environment variables (see `.env.example`):
 
 ### Import retry release (search index rebuild recommended)
 
-A GitHub file that fails to import is now retried on the next sync instead of
-waiting for the next push. Recipes that an earlier version imported only partly
-can be missing from the search or lack ingredients. The full rebuild repairs
+A GitHub file or feed entry that fails to import is now retried on the next run
+instead of waiting for its next change. Recipes that an earlier version imported
+only partly can be missing from the search or lack ingredients and tags. The full rebuild repairs
 them. Stop the app first:
 
 ```bash

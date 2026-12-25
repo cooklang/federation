@@ -397,3 +397,41 @@ async fn backfill_completes_a_partial_ingredient_list() {
         assert_eq!(stored, after);
     }
 }
+
+#[tokio::test]
+async fn backfill_restores_the_missing_tags_of_github_recipes_only() {
+    for from_github in [true, false] {
+        let pool = pool().await;
+        let content = "---\ntags: [winter]\n---\nSimmer @lentils{}.\n";
+        let recipe_id = seed_with_facts(&pool, content, None, None, None).await;
+        if from_github {
+            sqlx::query(
+                "INSERT INTO github_feeds (id, feed_id, repository_url, owner, repo_name)
+                 SELECT 1, feed_id, 'u', 'alice', 'recipes' FROM recipes",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO github_recipes
+                     (recipe_id, github_feed_id, file_path, file_sha, raw_url, html_url)
+                 VALUES (?, 1, 'a.cook', 's', 'u', 'u')",
+            )
+            .bind(recipe_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let index = SearchIndex::new(dir.path()).unwrap();
+
+        federation::cli::commands::backfill_locales(&pool, &index, true)
+            .await
+            .unwrap();
+
+        let tags = federation::db::tags::get_tags_for_recipe(&pool, recipe_id)
+            .await
+            .unwrap();
+        assert_eq!(tags.len(), usize::from(from_github));
+    }
+}

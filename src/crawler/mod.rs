@@ -47,6 +47,8 @@ enum ProcessResult {
     New(i64),
     /// Existing recipe was updated
     Updated(i64),
+    /// Recipe was stored without its content, which could not be downloaded
+    Incomplete(i64),
     /// Recipe was skipped (no changes detected)
     Skipped,
 }
@@ -207,6 +209,7 @@ impl Crawler {
         let mut new_recipes = 0;
         let mut updated_recipes = 0;
         let mut skipped_recipes = 0;
+        let mut failed_recipes = 0;
 
         let mut changed_recipe_ids = Vec::new();
 
@@ -230,8 +233,14 @@ impl Crawler {
                     updated_recipes += 1;
                     changed_recipe_ids.push(recipe_id);
                 }
+                Ok(ProcessResult::Incomplete(recipe_id)) => {
+                    failed_recipes += 1;
+                    changed_recipe_ids.push(recipe_id);
+                }
                 Ok(ProcessResult::Skipped) => skipped_recipes += 1,
                 Err(e) => {
+                    // An entry we refuse is refused again next time.
+                    failed_recipes += usize::from(!matches!(e, Error::Validation(_)));
                     let id = limits::shorten(&entry.id, 200);
                     warn!("Failed to process entry {}: {}", id, e);
                 }
@@ -240,15 +249,16 @@ impl Crawler {
 
         self.index_changed_recipes(pool, &changed_recipe_ids).await;
 
-        // Remember this version of the feed only now that its entries are
-        // processed. Otherwise an interrupted crawl would not be resumed: the
-        // server would answer the next request with "not modified".
+        // Remember this version of the feed only when all its entries are
+        // processed. Otherwise the crawl would not be resumed, nor the failed
+        // entries retried: the server would answer the next request with "not
+        // modified".
         let last_modified = fetch_result
             .last_modified
             .and_then(|s| chrono::DateTime::parse_from_rfc2822(&s).ok())
             .map(|dt| dt.with_timezone(&chrono::Utc));
 
-        let (etag, last_modified) = if finished {
+        let (etag, last_modified) = if finished && failed_recipes == 0 {
             (fetch_result.etag.as_deref(), last_modified)
         } else {
             (None, None)
@@ -259,8 +269,8 @@ impl Crawler {
         db::feeds::update_feed_status(pool, feed.id, "active", 0, None).await?;
 
         info!(
-            "Completed crawl of {}: {} new, {} updated, {} skipped (cached)",
-            feed_url, new_recipes, updated_recipes, skipped_recipes
+            "Completed crawl of {}: {} new, {} updated, {} skipped (cached), {} failed",
+            feed_url, new_recipes, updated_recipes, skipped_recipes, failed_recipes
         );
 
         Ok(CrawlResult {
@@ -536,6 +546,7 @@ async fn store_entry(
     };
     let facts = entry_facts(entry, parsed_content.as_ref(), existing_recipe.as_ref());
 
+    let downloaded = content.is_some();
     let result = match existing_recipe {
         Some(recipe) => {
             // Update existing recipe with new content
@@ -545,9 +556,9 @@ async fn store_entry(
                     recipe.id,
                     content_str,
                     content_hash.as_deref(),
-                    content_etag.as_deref(),
-                    content_last_modified_dt.as_ref(),
-                    entry.updated.as_ref(),
+                    None,
+                    None,
+                    None,
                     locale_code,
                     locale_source,
                 )
@@ -601,9 +612,9 @@ async fn store_entry(
                 // keep the recipe on top.
                 published_at: entry.published.map(|date| date.min(chrono::Utc::now())),
                 content_hash,
-                content_etag,
-                content_last_modified: content_last_modified_dt,
-                feed_entry_updated: entry.updated,
+                content_etag: None,
+                content_last_modified: None,
+                feed_entry_updated: None,
                 locale: locale_code.map(str::to_string),
                 locale_source: locale_source.map(str::to_string),
             };
@@ -629,7 +640,25 @@ async fn store_entry(
         db::ingredients::store_parsed_ingredients(pool, *recipe_id, parsed).await?;
     }
 
-    Ok(result)
+    // Only now that everything is stored, so the next crawl retries an entry
+    // that failed above or whose content could not be downloaded.
+    match result {
+        ProcessResult::New(recipe_id) | ProcessResult::Updated(recipe_id) if !downloaded => {
+            Ok(ProcessResult::Incomplete(recipe_id))
+        }
+        ProcessResult::New(recipe_id) | ProcessResult::Updated(recipe_id) => {
+            db::recipes::set_fetched_version(
+                pool,
+                recipe_id,
+                content_etag.as_deref(),
+                content_last_modified_dt.as_ref(),
+                entry.updated.as_ref(),
+            )
+            .await?;
+            Ok(result)
+        }
+        result => Ok(result),
+    }
 }
 
 #[derive(Debug)]
@@ -1084,7 +1113,7 @@ mod tests {
     fn recipe_id_of(result: ProcessResult) -> i64 {
         match result {
             ProcessResult::New(id) | ProcessResult::Updated(id) => id,
-            ProcessResult::Skipped => panic!("entry was skipped"),
+            other => panic!("unexpected result: {other:?}"),
         }
     }
 
@@ -1264,5 +1293,71 @@ mod tests {
         .unwrap();
 
         assert_eq!(ingredient_names(&pool, recipe_id).await, vec!["flour"]);
+    }
+
+    #[tokio::test]
+    async fn an_entry_that_failed_is_fetched_again() {
+        let (pool, recipe_id) = seeded_pool().await;
+        let stored = db::recipes::get_recipe(&pool, recipe_id).await.unwrap();
+        let feed_id = stored.feed_id;
+        let mut entry = entry_with(crate::crawler::parser::RecipeMetadata::default());
+        entry.updated = Some(chrono::Utc::now());
+        let store = |id: &str, stored: Option<Recipe>, content: Option<&str>| {
+            let pool = pool.clone();
+            let mut entry = entry.clone();
+            entry.id = id.to_string();
+            let fetched = FetchedContent {
+                content: content.map(str::to_string),
+                etag: content.map(|_| "v1".to_string()),
+                last_modified: None,
+            };
+            async move {
+                let url = "https://example.com/a.cook";
+                store_entry(&pool, feed_id, &entry, url, stored, fetched).await
+            }
+        };
+        let version = |id: &'static str| {
+            let pool = pool.clone();
+            async move {
+                let recipe = db::recipes::find_by_feed_and_external_id(&pool, feed_id, id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                (recipe.feed_entry_updated.is_some(), recipe.content_etag)
+            }
+        };
+
+        // The content could not be downloaded.
+        let result = store("a", None, None).await.unwrap();
+        assert!(matches!(result, ProcessResult::Incomplete(_)));
+        assert_eq!(version("a").await, (false, None));
+
+        // The database failed halfway, for a new and for a stored recipe.
+        sqlx::query(
+            "CREATE TRIGGER fail BEFORE INSERT ON recipe_ingredients
+             BEGIN SELECT RAISE(ABORT, 'full'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let text = Some("Mix @flour{}.\n");
+        assert!(store("b", None, text).await.is_err());
+        assert_eq!(version("b").await, (false, None));
+        let external_id = stored.external_id.clone();
+        assert!(store(&external_id, Some(stored), text).await.is_err());
+        let stored = db::recipes::get_recipe(&pool, recipe_id).await.unwrap();
+        assert!(stored.feed_entry_updated.is_none());
+
+        sqlx::query("DROP TRIGGER fail")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for id in ["a", "b"] {
+            let stored = db::recipes::find_by_feed_and_external_id(&pool, feed_id, id)
+                .await
+                .unwrap();
+            store(id, stored, text).await.unwrap();
+            assert_eq!(version(id).await, (true, Some("v1".to_string())));
+        }
     }
 }
