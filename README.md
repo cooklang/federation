@@ -252,6 +252,17 @@ Environment variables (see `.env.example`):
 
 ## Upgrading
 
+### Import retry release (search index rebuild recommended)
+
+A GitHub file that fails to import is now retried on the next sync instead of
+waiting for the next push. Recipes that an earlier version imported only partly
+can be missing from the search or lack ingredients. The full rebuild repairs
+them. Stop the app first:
+
+```bash
+federation backfill-locales --force
+```
+
 ### Input limits release
 
 Nothing to migrate: recipes already stored stay as they are. New limits, all
@@ -295,8 +306,8 @@ docker compose up -d app
 `backfill-locales --force` is the full rebuild: it re-indexes every recipe with
 its tags, ingredients and feed title, fills missing servings, total time
 and difficulty from the recipe's Cooklang metadata, and fills the ingredient
-list of every recipe that has none stored from its Cooklang content (recipes
-that already have ingredients keep them). (`federation reindex <url>` is a
+list of every recipe that has none or only a part of it stored from its Cooklang
+content (a list with any other ingredient is kept). (`federation reindex <url>` is a
 different command: it deletes one feed's recipes from the database and
 re-crawls that feed, and it does not rebuild the search index.) Recipes with
 no stored content are not indexed by the rebuild and will not appear in

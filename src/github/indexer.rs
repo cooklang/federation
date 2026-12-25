@@ -228,6 +228,7 @@ impl GitHubIndexer {
 
         // Count successes and collect successful recipe IDs for batch search indexing
         let mut indexed_count = 0;
+        let mut failed_count = 0;
         let mut successful_recipe_ids = Vec::new();
 
         for result in results {
@@ -238,6 +239,7 @@ impl GitHubIndexer {
                 }
                 Ok(None) => {}
                 Err(e) => {
+                    failed_count += 1;
                     warn!("Failed to index recipe: {}", e);
                 }
             }
@@ -276,9 +278,18 @@ impl GitHubIndexer {
         )
         .await?;
 
-        // Update GitHub feed with latest commit SHA
-        db::github::update_github_feed_commit(&self.pool, github_feed_id, &latest_commit_sha)
-            .await?;
+        // Remember the commit only when all of it is imported: a repository at
+        // its remembered commit is skipped, so a failed file would stay missing
+        // until the next push.
+        if failed_count == 0 {
+            db::github::update_github_feed_commit(&self.pool, github_feed_id, &latest_commit_sha)
+                .await?;
+        } else {
+            warn!(
+                "{} files of {}/{} failed and are retried on the next sync",
+                failed_count, github_feed.owner, github_feed.repo_name
+            );
+        }
 
         // Calculate metrics
         let duration = start.elapsed();
@@ -313,9 +324,9 @@ impl GitHubIndexer {
         debug!("Indexing recipe: {}", file_path);
 
         // Check if recipe already exists with same SHA
-        if let Some(existing) =
-            db::github::get_github_recipe_by_path(&self.pool, github_feed.id, file_path).await?
-        {
+        let existing =
+            db::github::get_github_recipe_by_path(&self.pool, github_feed.id, file_path).await?;
+        if let Some(existing) = &existing {
             if existing.file_sha == file_sha {
                 debug!("Recipe {} hasn't changed, skipping", file_path);
                 return Ok(Some(existing.recipe_id));
@@ -388,10 +399,36 @@ impl GitHubIndexer {
             github_feed.owner, github_feed.repo_name, github_feed.default_branch, file_path
         );
 
+        // The row that ties a recipe to its file. It gets the file's SHA only
+        // when everything is stored, so an interrupted import is redone.
+        let github_recipe = |recipe_id| NewGitHubRecipe {
+            recipe_id,
+            github_feed_id: github_feed.id,
+            file_path: file_path.to_string(),
+            file_sha: IMPORT_UNFINISHED.to_string(),
+            raw_url: raw_url.clone(),
+            html_url: html_url.clone(),
+        };
+
+        // An import may also have stopped before that row was stored.
+        let existing = match existing {
+            Some(existing) => Some(existing),
+            None => match db::recipes::find_by_feed_and_external_id(
+                &self.pool,
+                github_feed.feed_id,
+                file_path,
+            )
+            .await?
+            {
+                Some(recipe) => Some(
+                    db::github::create_github_recipe(&self.pool, &github_recipe(recipe.id)).await?,
+                ),
+                None => None,
+            },
+        };
+
         // Create or update recipe
-        let recipe_id = if let Some(existing) =
-            db::github::get_github_recipe_by_path(&self.pool, github_feed.id, file_path).await?
-        {
+        let (recipe_id, github_recipe_id) = if let Some(existing) = existing {
             // The file changed upstream: refresh everything we derive from it.
             let recipe = db::recipes::get_recipe(&self.pool, existing.recipe_id).await?;
             let facts = parsed_facts
@@ -412,8 +449,6 @@ impl GitHubIndexer {
             };
             db::recipes::update_recipe(&self.pool, recipe.id, &update).await?;
             db::recipes::set_content_hash(&self.pool, recipe.id, &content_hash).await?;
-            db::github::update_github_recipe_sha(&self.pool, existing.id, file_sha).await?;
-
             db::recipes::update_recipe_locale(
                 &self.pool,
                 recipe.id,
@@ -422,7 +457,7 @@ impl GitHubIndexer {
             )
             .await?;
 
-            recipe.id
+            (recipe.id, existing.id)
         } else {
             let _guard = self.create_lock.lock().await;
 
@@ -467,19 +502,10 @@ impl GitHubIndexer {
 
             let recipe = db::recipes::create_recipe(&self.pool, &new_recipe).await?;
 
-            // Create GitHub recipe entry
-            let new_github_recipe = NewGitHubRecipe {
-                recipe_id: recipe.id,
-                github_feed_id: github_feed.id,
-                file_path: file_path.to_string(),
-                file_sha: file_sha.to_string(),
-                raw_url: raw_url.clone(),
-                html_url: html_url.clone(),
-            };
+            let created =
+                db::github::create_github_recipe(&self.pool, &github_recipe(recipe.id)).await?;
 
-            db::github::create_github_recipe(&self.pool, &new_github_recipe).await?;
-
-            recipe.id
+            (recipe.id, created.id)
         };
 
         // Extract and store ingredients, cookware, and tags from parsed content
@@ -493,6 +519,8 @@ impl GitHubIndexer {
                 }
             }
         }
+
+        db::github::update_github_recipe_sha(&self.pool, github_recipe_id, file_sha).await?;
 
         // Return recipe ID for batch search indexing
         Ok(Some(recipe_id))
@@ -588,6 +616,9 @@ impl GitHubIndexer {
 }
 
 /// Extensions of the image files looked for next to a recipe
+/// The stored SHA of a file whose import has not finished. No file has it.
+const IMPORT_UNFINISHED: &str = "";
+
 const IMAGE_EXTENSIONS: [&str; 5] = [".jpg", ".jpeg", ".png", ".webp", ".gif"];
 
 fn is_cook_file(entry: &TreeEntry) -> bool {

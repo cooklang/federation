@@ -226,6 +226,88 @@ async fn a_file_that_is_not_clean_utf8_is_still_indexed() {
 }
 
 #[tokio::test]
+async fn a_file_that_failed_is_retried_without_a_new_commit() {
+    let h = Harness::new().await;
+    let mut repo = FakeRepo::new("alice", "recipes").await;
+    repo.set_files(&[("a.cook", "Boil @leek{}.\n"), ("b.cook", "Fry @egg{}.\n")])
+        .await;
+    repo.mocks.pop().unwrap().remove_async().await;
+    let indexer = h.indexer(&repo);
+
+    let feed = indexer.add_repository(&repo.url()).await.unwrap();
+    assert_eq!(h.titles().await, vec!["A"]);
+
+    repo.mount("GET", "/alice/recipes/main/b.cook", "Fry @egg{}.\n")
+        .await;
+    assert_eq!(indexer.index_repository(feed).await.unwrap(), 2);
+    assert_eq!(h.titles().await, vec!["A", "B"]);
+    assert_eq!(h.search_ids("fry").len(), 1);
+
+    // Everything is imported now, so the commit is not looked at again.
+    assert_eq!(indexer.index_repository(feed).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn an_interrupted_import_is_completed_by_the_next_sync() {
+    // Fail at each table written after the recipe itself.
+    for table in ["github_recipes", "recipe_ingredients", "recipe_tags"] {
+        let h = Harness::new().await;
+        let mut repo = FakeRepo::new("alice", "recipes").await;
+        repo.set_files(&[(
+            "a.cook",
+            "---\ntags: [winter]\n---\nBoil @leek{} in @water{}.\n",
+        )])
+        .await;
+        let indexer = h.indexer(&repo);
+        sqlx::query(&format!(
+            "CREATE TRIGGER fail BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'full'); END"
+        ))
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
+        let feed = indexer.add_repository(&repo.url()).await.unwrap();
+        assert!(h.search_ids("boil").is_empty(), "{table}");
+
+        sqlx::query("DROP TRIGGER fail")
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        indexer.index_repository(feed).await.unwrap();
+
+        let ids = h.search_ids("boil");
+        assert_eq!(ids.len(), 1, "{table}");
+        assert_eq!(h.titles().await, vec!["A"], "{table}");
+        let ingredients = db::ingredients::get_recipe_ingredients(&h.pool, ids[0])
+            .await
+            .unwrap();
+        assert_eq!(ingredients.len(), 2, "{table}");
+        let tags = db::tags::get_tags_for_recipe(&h.pool, ids[0])
+            .await
+            .unwrap();
+        assert_eq!(tags, vec!["winter"], "{table}");
+    }
+}
+
+#[tokio::test]
+async fn a_file_name_with_url_characters_is_downloaded() {
+    let h = Harness::new().await;
+    let mut repo = FakeRepo::new("alice", "recipes").await;
+    repo.set_files(&[("Soup #2 100%?.cook", "")]).await;
+    repo.mocks.pop().unwrap().remove_async().await;
+    repo.mount(
+        "GET",
+        "/alice/recipes/main/Soup%20%232%20100%25%3F.cook",
+        "Boil @leek{}.\n",
+    )
+    .await;
+
+    h.indexer(&repo).add_repository(&repo.url()).await.unwrap();
+
+    assert_eq!(h.search_ids("boil").len(), 1);
+}
+
+#[tokio::test]
 async fn only_so_much_of_a_repository_is_indexed() {
     let h = Harness::new().await;
     let mut repo = FakeRepo::new("alice", "recipes").await;

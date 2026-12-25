@@ -70,10 +70,23 @@ pub async fn get_ingredients_with_count(pool: &DbPool) -> Result<Vec<(String, i6
     Ok(ingredients)
 }
 
-/// Set recipe ingredients (replaces existing ingredients). The recipe page reads
-/// its list from the `.cook` text; these rows are for the ingredient filters.
-/// Leaves out names longer than [`MAX_INGREDIENT_CHARS`] and anything past the
-/// first [`MAX_INGREDIENTS_PER_RECIPE`], because publishers write both.
+/// The ingredients that are stored out of a recipe's list, with the names they
+/// are stored under. Leaves out names longer than [`MAX_INGREDIENT_CHARS`] and
+/// anything past the first [`MAX_INGREDIENTS_PER_RECIPE`], because publishers
+/// write both.
+pub fn storable_ingredients(
+    ingredients: &[RecipeIngredient],
+) -> impl Iterator<Item = (String, &RecipeIngredient)> {
+    ingredients
+        .iter()
+        .filter(|ingredient| ingredient.name.chars().count() <= MAX_INGREDIENT_CHARS)
+        .take(MAX_INGREDIENTS_PER_RECIPE)
+        .map(|ingredient| (normalize_ingredient(&ingredient.name), ingredient))
+}
+
+/// Set recipe ingredients (replaces existing ingredients) to the
+/// [`storable_ingredients`]. The recipe page reads its list from the `.cook`
+/// text; these rows are for the ingredient filters.
 pub async fn set_recipe_ingredients(
     pool: &DbPool,
     recipe_id: i64,
@@ -88,12 +101,7 @@ pub async fn set_recipe_ingredients(
         .execute(&mut *tx)
         .await?;
 
-    for ingredient in ingredients
-        .iter()
-        .filter(|ingredient| ingredient.name.chars().count() <= MAX_INGREDIENT_CHARS)
-        .take(MAX_INGREDIENTS_PER_RECIPE)
-    {
-        let name = normalize_ingredient(&ingredient.name);
+    for (name, ingredient) in storable_ingredients(ingredients) {
         // Recipes are stored concurrently, so another may add the name first.
         sqlx::query("INSERT OR IGNORE INTO ingredients (name) VALUES (?)")
             .bind(&name)

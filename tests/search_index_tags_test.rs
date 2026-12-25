@@ -354,3 +354,46 @@ async fn rebuilding_keeps_ingredients_already_stored() {
         .unwrap();
     assert_eq!(ingredient_names(stored), vec!["red lentils"]);
 }
+
+#[tokio::test]
+async fn backfill_completes_a_partial_ingredient_list() {
+    // (stored before, stored after) for a recipe with lentils, salt and water
+    let cases: [(&[&str], &[&str]); 3] = [
+        (&["lentils"], &["lentils", "salt", "water"]),
+        (&["lentils", "salt", "water"], &["lentils", "salt", "water"]),
+        (&["lentils", "stock"], &["lentils", "stock"]),
+    ];
+    for (before, after) in cases {
+        let pool = pool().await;
+        let content = "Simmer @Lentils{200%g} with @salt{} in @water{}.\n";
+        let recipe_id = seed_with_facts(&pool, content, None, None, None).await;
+        let rows: Vec<_> = before
+            .iter()
+            .map(|name| federation::db::models::RecipeIngredient {
+                name: name.to_string(),
+                quantity: None,
+                unit: None,
+            })
+            .collect();
+        federation::db::ingredients::set_recipe_ingredients(&pool, recipe_id, &rows)
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let index = SearchIndex::new(dir.path()).unwrap();
+
+        let stats = federation::cli::commands::backfill_locales(&pool, &index, true)
+            .await
+            .unwrap();
+
+        assert_eq!(stats.ingredients_filled, usize::from(before != after));
+        let mut stored: Vec<_> =
+            federation::db::ingredients::get_recipe_ingredients(&pool, recipe_id)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|ingredient| ingredient.name)
+                .collect();
+        stored.sort();
+        assert_eq!(stored, after);
+    }
+}

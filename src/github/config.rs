@@ -78,6 +78,12 @@ impl GitHubConfig {
 
     /// URL of a file's raw content on the default branch
     pub fn raw_url(&self, owner: &str, repo: &str, branch: &str, path: &str) -> String {
+        // Only what would change the meaning of the URL: the HTTP client
+        // encodes the rest.
+        let path = path
+            .replace('%', "%25")
+            .replace('#', "%23")
+            .replace('?', "%3F");
         format!("{}/{owner}/{repo}/{branch}/{path}", self.raw_base_url)
     }
 }

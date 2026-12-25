@@ -433,10 +433,11 @@ pub struct BackfillStats {
 /// Stored values are never overwritten. If the process dies before the write,
 /// a `--force` rerun fills them again.
 ///
-/// Likewise, a recipe with no stored ingredients gets the ingredient list of
-/// its Cooklang content (indexed, then written after the commit), so the
+/// Likewise, a recipe with none or only some of the ingredients of its Cooklang
+/// content gets the full list (indexed, then written after the commit), so the
 /// ingredient filters apply to feed recipes crawled before the crawler stored
-/// ingredients. A recipe that already has ingredients keeps them.
+/// ingredients, and to recipes whose import was interrupted. A recipe with any
+/// ingredient that is not in its content keeps its list.
 pub async fn backfill_locales(
     pool: &crate::db::DbPool,
     search_index: &crate::indexer::search::SearchIndex,
@@ -445,6 +446,7 @@ pub async fn backfill_locales(
     use crate::db::models::{Recipe, RecipeIngredient};
     use crate::indexer::locale::RecipeLocale;
     use crate::indexer::recipe_facts::RecipeFacts;
+    use std::collections::BTreeSet;
 
     /// Rows per batch. Keeps memory flat on large databases.
     const BATCH_SIZE: i64 = 500;
@@ -527,20 +529,17 @@ pub async fn backfill_locales(
 
             let mut extras = crate::indexer::extras::IndexExtras::load(pool, &recipe).await?;
 
-            // A recipe with no stored ingredients (feed recipes crawled
-            // before the crawler stored them) gets them from the same parse,
-            // so the ingredient filters apply to it. Stored rows are never
-            // overwritten.
-            if extras.ingredients.is_empty() {
-                let rows = parsed
-                    .as_ref()
-                    .map(|parsed| parsed.ingredient_rows())
-                    .unwrap_or_default();
-                if !rows.is_empty() {
-                    extras.ingredients = rows
-                        .iter()
-                        .map(|row| crate::db::ingredients::normalize_ingredient(&row.name))
-                        .collect();
+            // Ingredients the row lacks come from the same parse, so the
+            // ingredient filters apply to it. A stored list that is not just
+            // a part of the parsed one is left alone.
+            if let Some(parsed) = &parsed {
+                let rows = parsed.ingredient_rows();
+                let listed: BTreeSet<String> = crate::db::ingredients::storable_ingredients(&rows)
+                    .map(|(name, _)| name)
+                    .collect();
+                let stored: BTreeSet<String> = extras.ingredients.iter().cloned().collect();
+                if stored.len() < listed.len() && stored.is_subset(&listed) {
+                    extras.ingredients = listed.into_iter().collect();
                     filled_ingredients.push((recipe.id, rows));
                 }
             }
