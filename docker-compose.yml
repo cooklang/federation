@@ -1,6 +1,6 @@
 services:
   app:
-    image: ghcr.io/cooklang/federation:0.5.8
+    image: ghcr.io/cooklang/federation:0.5.9
     build: .
     ports:
       # Loopback only: nginx (behind Cloudflare) fronts it. Docker-published
