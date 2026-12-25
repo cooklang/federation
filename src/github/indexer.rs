@@ -11,7 +11,7 @@ use crate::{
     Error, Result,
 };
 use futures::stream::{self, StreamExt};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::{debug, info, warn};
@@ -200,6 +200,9 @@ impl GitHubIndexer {
             );
         }
 
+        self.follow_moved_files(&github_feed, &cook_files, &cook_paths)
+            .await?;
+
         let total_recipes = cook_files.len();
         info!(
             "Found {} .cook files in {}/{} - Processing with concurrency {}",
@@ -245,12 +248,21 @@ impl GitHubIndexer {
             }
         }
 
-        // Files that left the repository take their recipes with them.
-        let stale: Vec<_> = db::github::list_github_recipes_by_feed(&self.pool, github_feed_id)
-            .await?
-            .into_iter()
-            .filter(|r| !cook_paths.contains(&r.file_path))
-            .collect();
+        // Files that left the repository take their recipes with them. A cut-off
+        // listing does not tell which ones did.
+        let stale: Vec<_> = if tree.truncated {
+            warn!(
+                "GitHub cut off the file list of {}/{}: recipes of removed files are kept",
+                github_feed.owner, github_feed.repo_name
+            );
+            Vec::new()
+        } else {
+            db::github::list_github_recipes_by_feed(&self.pool, github_feed_id)
+                .await?
+                .into_iter()
+                .filter(|r| !cook_paths.contains(&r.file_path))
+                .collect()
+        };
 
         // Files that left the repository leave the index and the database.
         if !stale.is_empty() {
@@ -310,6 +322,73 @@ impl GitHubIndexer {
         );
 
         Ok(indexed_count)
+    }
+
+    /// Let the recipes of moved or renamed files follow them, so they keep their
+    /// id and address. A file has moved when its old path is gone and a path
+    /// without a recipe has the same content.
+    async fn follow_moved_files(
+        &self,
+        github_feed: &crate::db::models::GitHubFeed,
+        cook_files: &[(String, String)],
+        cook_paths: &HashSet<String>,
+    ) -> Result<()> {
+        let (known, gone): (Vec<_>, Vec<_>) =
+            db::github::list_github_recipes_by_feed(&self.pool, github_feed.id)
+                .await?
+                .into_iter()
+                .partition(|r| cook_paths.contains(&r.file_path));
+        let known: HashSet<&str> = known.iter().map(|r| r.file_path.as_str()).collect();
+        let mut new_paths: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (path, sha) in cook_files {
+            if !known.contains(path.as_str()) {
+                new_paths.entry(sha).or_default().push(path);
+            }
+        }
+
+        for github_recipe in &gone {
+            let Some(path) = new_paths
+                .get_mut(github_recipe.file_sha.as_str())
+                .and_then(Vec::pop)
+            else {
+                continue;
+            };
+            info!(
+                "{}/{}: {} moved to {}",
+                github_feed.owner, github_feed.repo_name, github_recipe.file_path, path
+            );
+            let moved = self.new_github_recipe(github_feed, github_recipe.recipe_id, path);
+            // Not moved, the file is imported as a new recipe.
+            if let Err(e) = db::github::move_github_recipe(&self.pool, github_recipe, &moved).await
+            {
+                warn!("Failed to move recipe {}: {}", github_recipe.recipe_id, e);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// The row that ties a recipe to its file. It gets the file's SHA only when
+    /// everything is stored, so an interrupted import is redone.
+    fn new_github_recipe(
+        &self,
+        github_feed: &crate::db::models::GitHubFeed,
+        recipe_id: i64,
+        file_path: &str,
+    ) -> NewGitHubRecipe {
+        NewGitHubRecipe {
+            recipe_id,
+            github_feed_id: github_feed.id,
+            file_path: file_path.to_string(),
+            file_sha: IMPORT_UNFINISHED.to_string(),
+            raw_url: self.config.raw_url(
+                &github_feed.owner,
+                &github_feed.repo_name,
+                &github_feed.default_branch,
+                file_path,
+            ),
+            html_url: html_url(github_feed, file_path),
+        }
     }
 
     /// Index a single recipe file from GitHub
@@ -394,21 +473,8 @@ impl GitHubIndexer {
             .and_then(|img| resolve_image_url(&img, &raw_url))
             .or(sibling_image_url);
 
-        let html_url = format!(
-            "https://github.com/{}/{}/blob/{}/{}",
-            github_feed.owner, github_feed.repo_name, github_feed.default_branch, file_path
-        );
-
-        // The row that ties a recipe to its file. It gets the file's SHA only
-        // when everything is stored, so an interrupted import is redone.
-        let github_recipe = |recipe_id| NewGitHubRecipe {
-            recipe_id,
-            github_feed_id: github_feed.id,
-            file_path: file_path.to_string(),
-            file_sha: IMPORT_UNFINISHED.to_string(),
-            raw_url: raw_url.clone(),
-            html_url: html_url.clone(),
-        };
+        let html_url = html_url(github_feed, file_path);
+        let github_recipe = |recipe_id| self.new_github_recipe(github_feed, recipe_id, file_path);
 
         // An import may also have stopped before that row was stored.
         let existing = match existing {
@@ -562,7 +628,7 @@ impl GitHubIndexer {
         Ok(())
     }
 
-    /// List all GitHub repositories
+    /// List the GitHub repositories to sync, without the disabled ones
     pub async fn list_repositories(&self) -> Result<Vec<crate::db::models::GitHubFeedWithStats>> {
         db::github::list_github_feeds_with_stats(&self.pool).await
     }
@@ -616,6 +682,14 @@ impl GitHubIndexer {
 }
 
 /// Extensions of the image files looked for next to a recipe
+/// The page of a file on GitHub
+fn html_url(github_feed: &crate::db::models::GitHubFeed, file_path: &str) -> String {
+    format!(
+        "https://github.com/{}/{}/blob/{}/{}",
+        github_feed.owner, github_feed.repo_name, github_feed.default_branch, file_path
+    )
+}
+
 /// The stored SHA of a file whose import has not finished. No file has it.
 const IMPORT_UNFINISHED: &str = "";
 

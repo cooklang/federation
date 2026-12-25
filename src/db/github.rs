@@ -75,7 +75,8 @@ pub async fn list_github_feeds(pool: &DbPool) -> Result<Vec<GitHubFeed>> {
     Ok(feeds)
 }
 
-/// List GitHub feeds with statistics
+/// List the GitHub feeds to sync, with statistics: everything except the ones
+/// that were switched off. As with web feeds, `error` ones are retried.
 pub async fn list_github_feeds_with_stats(pool: &DbPool) -> Result<Vec<GitHubFeedWithStats>> {
     let feeds = sqlx::query_as::<_, GitHubFeedWithStats>(
         r#"
@@ -85,7 +86,8 @@ pub async fn list_github_feeds_with_stats(pool: &DbPool) -> Result<Vec<GitHubFee
             f.title as feed_title
         FROM github_feeds gf
         LEFT JOIN github_recipes gr ON gf.id = gr.github_feed_id
-        LEFT JOIN feeds f ON gf.feed_id = f.id
+        JOIN feeds f ON gf.feed_id = f.id
+        WHERE f.status IN ('active', 'error')
         GROUP BY gf.id
         ORDER BY gf.created_at DESC
         "#,
@@ -238,6 +240,48 @@ pub async fn list_github_recipes_by_feed(
     .await?;
 
     Ok(recipes)
+}
+
+/// Point a GitHub recipe at the new path of its file. With an empty `file_sha`
+/// everything else that depends on the path is refreshed by the next import.
+pub async fn move_github_recipe(
+    pool: &DbPool,
+    github_recipe: &GitHubRecipe,
+    moved: &NewGitHubRecipe,
+) -> Result<()> {
+    let now = Utc::now();
+    let mut tx = pool.begin().await?;
+
+    sqlx::query(
+        r#"
+        UPDATE github_recipes
+        SET file_path = ?, file_sha = ?, raw_url = ?, html_url = ?, updated_at = ?
+        WHERE id = ?
+        "#,
+    )
+    .bind(&moved.file_path)
+    .bind(&moved.file_sha)
+    .bind(&moved.raw_url)
+    .bind(&moved.html_url)
+    .bind(now)
+    .bind(github_recipe.id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "UPDATE recipes SET external_id = ?, source_url = ?, enclosure_url = ?, updated_at = ? \
+         WHERE id = ?",
+    )
+    .bind(&moved.file_path)
+    .bind(&moved.html_url)
+    .bind(&moved.raw_url)
+    .bind(now)
+    .bind(github_recipe.recipe_id)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Update GitHub recipe SHA

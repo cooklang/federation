@@ -2,6 +2,7 @@ use crate::config::feeds::{FeedConfig, FeedEntry, FeedType};
 use crate::db::{self, models::*, DbPool};
 use crate::error::Result;
 use crate::github::parse_repository_url;
+use crate::indexer::search::SearchIndex;
 use chrono::Utc;
 use std::collections::HashMap;
 use tracing::{debug, info, warn};
@@ -89,9 +90,8 @@ pub async fn sync_feeds_from_config(pool: &DbPool, config: &FeedConfig) -> Resul
         config.feeds.iter().map(|f| (f.url.clone(), f)).collect();
 
     for (url, feed) in existing_by_url {
-        // Only disable feeds that came from config (source='config')
-        // and are currently active
-        if feed.status == "active" && !config_urls.contains_key(&url) {
+        // Including those in `error`, which would otherwise still be crawled
+        if feed.status != "disabled" && !config_urls.contains_key(&url) {
             match disable_feed(pool, &feed).await {
                 Ok(_) => {
                     info!("Disabled feed no longer in config: {}", url);
@@ -108,6 +108,53 @@ pub async fn sync_feeds_from_config(pool: &DbPool, config: &FeedConfig) -> Resul
 
     report.log_summary();
     Ok(report)
+}
+
+/// Remove the recipes of the feeds that the configuration switches off with
+/// `enabled: false`. Returns how many recipes were removed.
+///
+/// A feed that is only missing from the configuration keeps its recipes: loading
+/// a wrong or incomplete file must not empty the site.
+pub async fn remove_recipes_of_disabled_feeds(
+    pool: &DbPool,
+    search_index: &SearchIndex,
+    config: &FeedConfig,
+) -> Result<i64> {
+    let mut removed = 0;
+
+    for entry in config.feeds.iter().filter(|entry| !entry.enabled) {
+        let Some(feed) = db::feeds::get_feed_by_url(pool, &entry.url).await? else {
+            continue;
+        };
+        let recipe_ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM recipes WHERE feed_id = ?")
+            .bind(feed.id)
+            .fetch_all(pool)
+            .await?;
+        if recipe_ids.is_empty() {
+            continue;
+        }
+
+        // The index first: if this is interrupted, the rows are still there to
+        // find the recipes by on the next start.
+        let mut writer = search_index.locked_writer().await?;
+        for &recipe_id in &recipe_ids {
+            search_index.delete_recipe(&mut writer, recipe_id)?;
+        }
+        search_index.commit(&mut writer)?;
+        drop(writer);
+
+        // Also makes the feed be fetched in full when it is enabled again
+        let count = crate::cli::commands::reindex_feed(pool, &entry.url).await?;
+        info!("Removed {} recipes of disabled feed {}", count, entry.url);
+        removed += count;
+    }
+
+    // Repositories may have files that were left out as copies of these recipes
+    if removed > 0 {
+        db::github::forget_github_feed_commits(pool).await?;
+    }
+
+    Ok(removed)
 }
 
 /// Synchronize a single feed entry
@@ -445,6 +492,12 @@ feeds:
         let file1 = create_test_config(config_content1);
         let config1 = FeedConfig::from_file(file1.path()).unwrap();
         sync_feeds_from_config(&pool, &config1).await.unwrap();
+
+        // Failing feeds are still crawled, so removal has to stop them too
+        sqlx::query("UPDATE feeds SET status = 'error' WHERE title = 'Feed 2'")
+            .execute(&pool)
+            .await
+            .unwrap();
 
         // Second config with one feed removed
         let config_content2 = r#"

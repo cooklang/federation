@@ -131,6 +131,13 @@ A maintainer will review your PR and may request changes. Once approved and merg
 
 ### Disabled Feed Fields
 
+`enabled: false` takes a feed off the site: at the next start its recipes are deleted
+and it is no longer fetched. Setting it back to `true` imports the feed again, with
+new recipe addresses. Recipes whose source is gone cannot be brought back.
+
+An entry that is deleted from this file is no longer fetched either, but its recipes
+stay. To remove them, keep the entry with `enabled: false`.
+
 When disabling a feed, add these fields:
 
 | Field | Type | Description |

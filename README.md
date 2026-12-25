@@ -252,6 +252,15 @@ Environment variables (see `.env.example`):
 
 ## Upgrading
 
+### Disabled feeds release
+
+At the first start, the recipes of feeds with `enabled: false` in `feeds.yaml` are
+deleted from the database and the search index. GitHub feeds used to be synced
+and shown even when disabled. Recipes whose repository no longer exists cannot be
+imported again, so back up the database first if you want to keep them.
+
+Recipes of moved or renamed GitHub files now keep their address.
+
 ### Import retry release (search index rebuild recommended)
 
 A GitHub file or feed entry that fails to import is now retried on the next run

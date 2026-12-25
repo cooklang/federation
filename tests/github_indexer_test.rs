@@ -4,6 +4,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use federation::config::sync;
 use federation::db::{self, init_pool, run_migrations};
 use federation::github::{GitHubConfig, GitHubIndexer};
 use federation::indexer::{SearchIndex, SearchQuery};
@@ -17,6 +18,8 @@ struct FakeRepo {
     repo: String,
     mocks: Vec<Mock>,
     commit: u32,
+    /// Whether GitHub says that the file list is incomplete
+    truncated: bool,
 }
 
 fn sha(text: &str) -> String {
@@ -33,6 +36,7 @@ impl FakeRepo {
             repo: repo.to_string(),
             mocks: Vec::new(),
             commit: 0,
+            truncated: false,
         }
     }
 
@@ -93,7 +97,8 @@ impl FakeRepo {
                 json!({"path": path, "mode": "100644", "sha": sha(content), "size": content.len(), "type": "blob"})
             })
             .collect();
-        let tree = json!({"sha": tree_sha, "url": "u", "tree": entries, "truncated": false});
+        let tree =
+            json!({"sha": tree_sha, "url": "u", "tree": entries, "truncated": self.truncated});
         self.mount(
             "GET",
             &format!("{api}/git/trees/{tree_sha}"),
@@ -441,6 +446,143 @@ async fn a_file_removed_from_the_repository_is_removed_from_db_and_search() {
         .unwrap();
     assert_eq!(github_rows.len(), 1);
     assert_eq!(github_rows[0].file_path, "Soup.cook");
+}
+
+#[tokio::test]
+async fn a_moved_file_keeps_its_recipe() {
+    let h = Harness::new().await;
+    let mut repo = FakeRepo::new("alice", "recipes").await;
+    repo.set_files(&[
+        ("Soup.cook", "Simmer @stock{}.\n"),
+        ("Stew.cook", "Braise @beef{}.\n"),
+    ])
+    .await;
+    let indexer = h.indexer(&repo);
+    let feed_id = indexer.add_repository(&repo.url()).await.unwrap();
+    let (soup, stew) = (h.search_ids("stock"), h.search_ids("beef"));
+
+    // One is put in a folder, the other renamed, which changes its title.
+    repo.set_files(&[
+        ("starters/Soup.cook", "Simmer @stock{}.\n"),
+        ("Goulash.cook", "Braise @beef{}.\n"),
+    ])
+    .await;
+    indexer.index_repository(feed_id).await.unwrap();
+
+    assert_eq!(h.titles().await, vec!["Goulash", "Soup"]);
+    assert_eq!(h.search_ids("stock"), soup);
+    assert_eq!(h.search_ids("goulash"), stew);
+    let recipe = db::recipes::get_recipe(&h.pool, soup[0]).await.unwrap();
+    assert_eq!(recipe.external_id, "starters/Soup.cook");
+    assert!(recipe.enclosure_url.ends_with("/main/starters/Soup.cook"));
+    assert!(recipe.source_url.unwrap().ends_with("/starters/Soup.cook"));
+}
+
+#[tokio::test]
+async fn a_cut_off_file_list_removes_nothing() {
+    let h = Harness::new().await;
+    let mut repo = FakeRepo::new("alice", "recipes").await;
+    repo.set_files(&[
+        ("a.cook", "Bake @flour{}.\n"),
+        ("b.cook", "Boil @rice{}.\n"),
+    ])
+    .await;
+    let indexer = h.indexer(&repo);
+    let feed_id = indexer.add_repository(&repo.url()).await.unwrap();
+
+    repo.truncated = true;
+    repo.set_files(&[("a.cook", "Bake @flour{}.\n")]).await;
+    indexer.index_repository(feed_id).await.unwrap();
+    assert_eq!(h.titles().await, vec!["A", "B"]);
+
+    repo.truncated = false;
+    repo.set_files(&[("a.cook", "Bake @flour{}.\n")]).await;
+    indexer.index_repository(feed_id).await.unwrap();
+    assert_eq!(h.titles().await, vec!["A"]);
+}
+
+/// Apply a configuration with these repositories, as at startup.
+async fn configure(h: &Harness, repos: &[(&FakeRepo, bool)]) -> i64 {
+    let mut yaml = "version: 1\nfeeds:\n".to_string();
+    for (repo, enabled) in repos {
+        yaml += &format!(
+            "  - url: \"{}\"\n    title: \"{}\"\n    feed_type: github\n    enabled: {enabled}\n    \
+             added_by: \"@tester\"\n    added_at: \"2025-10-13\"\n",
+            repo.url(),
+            repo.owner
+        );
+        if !enabled {
+            yaml += "    disabled_at: \"2025-10-14\"\n    disabled_by: \"@tester\"\n";
+        }
+    }
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), yaml).unwrap();
+    let config = federation::config::feeds::FeedConfig::from_file(file.path()).unwrap();
+    sync::sync_feeds_from_config(&h.pool, &config)
+        .await
+        .unwrap();
+    sync::remove_recipes_of_disabled_feeds(&h.pool, &h.search, &config)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_disabled_repository_leaves_the_site_and_is_not_synced() {
+    let h = Harness::new().await;
+    let mut alice = FakeRepo::new("alice", "recipes").await;
+    let mut bob = FakeRepo::new("bob", "recipes").await;
+    alice
+        .set_files(&[
+            ("a.cook", "Bake @flour{}.\n"),
+            ("b.cook", "Boil @rice{}.\n"),
+        ])
+        .await;
+    // b.cook is a copy, so only alice's is imported.
+    bob.set_files(&[("b.cook", "Boil @rice{}.\n"), ("c.cook", "Fry @egg{}.\n")])
+        .await;
+    let alice_id = h
+        .indexer(&alice)
+        .add_repository(&alice.url())
+        .await
+        .unwrap();
+    let bob_id = h.indexer(&bob).add_repository(&bob.url()).await.unwrap();
+    assert_eq!(h.titles().await, vec!["A", "B", "C"]);
+    let synced = || async {
+        let mut ids: Vec<i64> = h
+            .indexer(&bob)
+            .list_repositories()
+            .await
+            .unwrap()
+            .iter()
+            .map(|repo| repo.id)
+            .collect();
+        ids.sort();
+        ids
+    };
+
+    assert_eq!(configure(&h, &[(&alice, true), (&bob, true)]).await, 0);
+    assert_eq!(synced().await, vec![alice_id, bob_id]);
+
+    // Missing from the configuration: no longer synced, but nothing is lost.
+    assert_eq!(configure(&h, &[(&bob, true)]).await, 0);
+    assert_eq!(synced().await, vec![bob_id]);
+    assert_eq!(h.titles().await, vec!["A", "B", "C"]);
+
+    // Switched off: the recipes go, and bob's copy takes the place of alice's.
+    assert_eq!(configure(&h, &[(&alice, false), (&bob, true)]).await, 2);
+    assert_eq!(synced().await, vec![bob_id]);
+    assert_eq!(h.titles().await, vec!["C"]);
+    assert!(h.search_ids("flour").is_empty());
+    h.indexer(&bob).index_repository(bob_id).await.unwrap();
+    assert_eq!(h.titles().await, vec!["B", "C"]);
+    assert_eq!(configure(&h, &[(&alice, false), (&bob, true)]).await, 0);
+
+    // Switched on again: they come back without a new commit.
+    configure(&h, &[(&alice, true), (&bob, true)]).await;
+    assert_eq!(synced().await, vec![alice_id, bob_id]);
+    h.indexer(&alice).index_repository(alice_id).await.unwrap();
+    assert_eq!(h.titles().await, vec!["A", "B", "C"]);
+    assert_eq!(h.search_ids("flour").len(), 1);
 }
 
 #[tokio::test]

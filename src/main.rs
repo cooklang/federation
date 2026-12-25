@@ -99,7 +99,8 @@ async fn serve(mut settings: Settings, port: Option<u16>, host: Option<String>) 
     let feed_config_path =
         std::env::var("FEED_CONFIG_PATH").unwrap_or_else(|_| "config/feeds.yaml".to_string());
 
-    match federation::config::feeds::FeedConfig::from_file(&feed_config_path) {
+    let feed_config = federation::config::feeds::FeedConfig::from_file(&feed_config_path);
+    match &feed_config {
         Ok(feed_config) => {
             info!(
                 "Loaded feed configuration: {} feeds ({} enabled)",
@@ -107,7 +108,7 @@ async fn serve(mut settings: Settings, port: Option<u16>, host: Option<String>) 
                 feed_config.enabled_count()
             );
 
-            match federation::config::sync::sync_feeds_from_config(&pool, &feed_config).await {
+            match federation::config::sync::sync_feeds_from_config(&pool, feed_config).await {
                 Ok(report) => {
                     info!(
                         "Feed synchronization completed: {} added, {} updated, {} disabled, {} re-enabled, {} unchanged",
@@ -138,6 +139,18 @@ async fn serve(mut settings: Settings, port: Option<u16>, host: Option<String>) 
     let index_path = std::path::PathBuf::from(&settings.search.index_path);
     let search_index = Arc::new(SearchIndex::new(&index_path)?);
     info!("Search index initialized at {:?}", index_path);
+
+    if let Ok(feed_config) = &feed_config {
+        if let Err(e) = federation::config::sync::remove_recipes_of_disabled_feeds(
+            &pool,
+            &search_index,
+            feed_config,
+        )
+        .await
+        {
+            warn!("Failed to remove the recipes of disabled feeds: {}", e);
+        }
+    }
 
     // Initialize crawler; it indexes the recipes each crawl creates or updates
     let crawler = Arc::new(
