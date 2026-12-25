@@ -1405,13 +1405,16 @@ feeds:
     title: "Yago Iglesias' Recipes"
     feed_type: github
     branch: "main"
-    enabled: true
+    enabled: false
     tags:
       - cookbook
       - github
     notes: "Found via GitHub search (9 recipes, ⭐ 0)"
     added_by: "dubadub"
     added_at: "2026-09-09"
+    disabled_at: "2026-12-25"
+    disabled_by: "dubadub"
+    disabled_reason: "Repository no longer exists (GitHub returns 404)"
 
   - url: "https://github.com/BadRom1/Cahier-de-recette"
     title: "Romain Badino's Cahier de Recettes (French)"
