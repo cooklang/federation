@@ -220,7 +220,12 @@ pub fn parse_recipe_for_view(content: &str) -> Result<ParsedRecipeData> {
 fn parse(content: &str, log_warnings: bool) -> Result<ParsedRecipeData> {
     debug!("Parsing Cooklang recipe with cooklang library");
 
-    parse_limits::check(content)?;
+    if let Err(refusal) = parse_limits::check(content) {
+        if log_warnings {
+            warn!("Recipe not parsed: {}", refusal);
+        }
+        return Err(refusal);
+    }
 
     // Create parser with basic extensions
     let parser = CooklangParser::new(Extensions::empty(), Converter::default());

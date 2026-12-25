@@ -990,6 +990,7 @@ dependencies = [
  "clap",
  "cooklang",
  "dotenvy",
+ "encoding_rs",
  "feed-rs",
  "futures",
  "isolang",

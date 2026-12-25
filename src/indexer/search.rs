@@ -695,6 +695,16 @@ const MAX_QUERY_SCANS: usize = 24;
 const MAX_SLOP_WORDS: usize = 8;
 const MAX_SLOP: u32 = 10;
 
+/// Most phrases with slop, other than pairs of words, in a free-text query.
+const MAX_SLOP_PHRASES: usize = 2;
+
+/// The expensive operators seen so far in a free-text query.
+#[derive(Default)]
+struct QueryCost {
+    scans: usize,
+    slop_phrases: usize,
+}
+
 /// Reject a free-text query that is unsafe to hand to Tantivy's recursive
 /// parser, or too expensive to run. The first counts are taken over the raw text, so
 /// they can only overestimate what the parser sees:
@@ -723,39 +733,44 @@ fn check_query_bounds(q: &str) -> Result<()> {
     // Safe to parse now, so the rest is judged on what the parser makes of it.
     // A query it cannot parse is reported by the caller.
     match tantivy::query_grammar::parse_query(q) {
-        Ok(ast) => check_query_cost(&ast, &mut 0),
+        Ok(ast) => check_query_cost(&ast, &mut QueryCost::default()),
         Err(_) => Ok(()),
     }
 }
 
-/// Reject the operators that are too expensive to run. `scans` counts the
-/// ranges and prefixes seen so far. The nesting limit bounds the recursion.
-fn check_query_cost(ast: &UserInputAst, scans: &mut usize) -> Result<()> {
+/// Reject the operators that are too expensive to run. The nesting limit bounds
+/// the recursion.
+fn check_query_cost(ast: &UserInputAst, cost: &mut QueryCost) -> Result<()> {
     let leaf = match ast {
         UserInputAst::Clause(clauses) => {
             return clauses
                 .iter()
-                .try_for_each(|(_, clause)| check_query_cost(clause, scans))
+                .try_for_each(|(_, clause)| check_query_cost(clause, cost))
         }
-        UserInputAst::Boost(boosted, _) => return check_query_cost(boosted, scans),
+        UserInputAst::Boost(boosted, _) => return check_query_cost(boosted, cost),
         UserInputAst::Leaf(leaf) => leaf,
     };
     match &**leaf {
-        UserInputLeaf::Range { .. } => *scans += 1,
+        UserInputLeaf::Range { .. } => cost.scans += 1,
         UserInputLeaf::Literal(literal) => {
-            *scans += usize::from(literal.prefix);
+            cost.scans += usize::from(literal.prefix);
             let words = count_words(&literal.phrase);
-            if literal.slop > 0 && words > 2 && (words > MAX_SLOP_WORDS || literal.slop > MAX_SLOP)
-            {
-                return Err(Error::Validation(format!(
-                    "Invalid query: a phrase with ~ accepts at most {MAX_SLOP_WORDS} words \
-                     and a distance of {MAX_SLOP}"
-                )));
+            if literal.slop > 0 && words > 2 {
+                cost.slop_phrases += 1;
+                if words > MAX_SLOP_WORDS
+                    || literal.slop > MAX_SLOP
+                    || cost.slop_phrases > MAX_SLOP_PHRASES
+                {
+                    return Err(Error::Validation(format!(
+                        "Invalid query: at most {MAX_SLOP_PHRASES} phrases with ~ are accepted, \
+                         of at most {MAX_SLOP_WORDS} words and a distance of {MAX_SLOP}"
+                    )));
+                }
             }
         }
         _ => {}
     }
-    if *scans > MAX_QUERY_SCANS {
+    if cost.scans > MAX_QUERY_SCANS {
         return Err(Error::Validation(format!(
             "Invalid query: at most {MAX_QUERY_SCANS} ranges and prefixes are accepted"
         )));
@@ -2319,8 +2334,9 @@ mod filter_tests {
             format!("\"{}\"~1", words(MAX_SLOP_WORDS + 1)),
             format!("\"{}\"~{}", words(3), MAX_SLOP + 1),
             format!("dinner OR (title:\"{}\"~99^2)", words(3)),
+            "\"a b c\"~1 \"a b d\"~1 \"a b e\"~1".to_string(),
         ] {
-            assert!(refusal(&f, &q).contains("phrase with ~"), "{q}");
+            assert!(refusal(&f, &q).contains("phrases with ~"), "{q}");
         }
 
         // All different, because the parser drops exact repeats.

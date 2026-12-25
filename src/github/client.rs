@@ -175,7 +175,12 @@ impl GitHubClient {
         }
 
         // The header can be missing, so the limit also holds while reading.
-        safe_http::read_text(response, self.config.max_file_size_bytes as usize).await
+        let max_size = self.config.max_file_size_bytes as usize;
+        let bytes = safe_http::read_bytes(response, max_size).await?;
+
+        // People's files are not all clean UTF-8: drop a byte order mark and
+        // replace what cannot be decoded, rather than refuse the recipe.
+        Ok(encoding_rs::UTF_8.decode(&bytes).0.into_owned())
     }
 
     /// Get current rate limit status

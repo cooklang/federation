@@ -6,6 +6,7 @@
 //! ingredient names in odd places. We index the rendered text instead.
 
 use crate::indexer::cooklang_parser::{parse_recipe, StepItem};
+use crate::indexer::parse_limits::MAX_RECIPE_BYTES;
 
 /// The searchable prose of a recipe: step text with ingredient and cookware
 /// names inlined, section names, notes and the description. Quantities, units,
@@ -47,7 +48,11 @@ pub fn instructions_text(content: &str) -> String {
 
             out
         }
-        Err(_) => strip_markup(content),
+        // No more of it than of a recipe that parses.
+        Err(_) => {
+            let end = content.floor_char_boundary(MAX_RECIPE_BYTES);
+            strip_markup(&content[..end])
+        }
     }
 }
 
@@ -168,6 +173,13 @@ mod tests {
         // `--` cuts the line before braces are matched.
         assert_eq!(strip_markup("a { -- } b\nc"), "a\nc");
         assert_eq!(strip_markup("é[- ü -]ñ{ö}ß"), "é ñ ß");
+    }
+
+    #[test]
+    fn only_the_start_of_an_oversized_recipe_is_indexed() {
+        let text = instructions_text(&"é ".repeat(MAX_RECIPE_BYTES));
+        assert!(text.starts_with("é é"));
+        assert!(text.len() <= MAX_RECIPE_BYTES);
     }
 
     /// Over a million spans on one line: this only finishes in reasonable time

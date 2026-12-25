@@ -33,6 +33,13 @@ const MAX_FEED_USAGE: FeedUsage = FeedUsage {
     content_bytes: 50 * 1024 * 1024,
 };
 
+fn feed_is_full() -> Error {
+    Error::Validation(format!(
+        "the feed is at its limit of {} recipes or {} bytes",
+        MAX_FEED_USAGE.recipes, MAX_FEED_USAGE.content_bytes
+    ))
+}
+
 /// Result of processing a single feed entry
 #[derive(Debug)]
 enum ProcessResult {
@@ -326,6 +333,10 @@ impl Crawler {
                 }
             }
             None => {
+                // Nothing to fetch if there is no room for it
+                if db::recipes::feed_usage(pool, feed_id).await?.recipes >= MAX_FEED_USAGE.recipes {
+                    return Err(feed_is_full());
+                }
                 // New recipe, definitely need to fetch
                 debug!("Entry {} is new, will fetch", entry.id);
                 true
@@ -513,10 +524,7 @@ async fn store_entry(
     if (existing_recipe.is_none() && usage.recipes >= MAX_FEED_USAGE.recipes)
         || (growth > 0 && usage.content_bytes + growth > MAX_FEED_USAGE.content_bytes)
     {
-        return Err(Error::Validation(format!(
-            "the feed is at its limit of {} recipes or {} bytes",
-            MAX_FEED_USAGE.recipes, MAX_FEED_USAGE.content_bytes
-        )));
+        return Err(feed_is_full());
     }
 
     let locale = parsed_content

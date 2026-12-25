@@ -112,11 +112,17 @@ pub fn into_error(error: reqwest::Error) -> Error {
     }
 }
 
-/// Read a UTF-8 body chunk by chunk and give up as soon as it passes the limit.
+/// Read a UTF-8 body of at most `max_size` bytes: see [`read_bytes`].
+pub async fn read_text(response: Response, max_size: usize) -> Result<String> {
+    String::from_utf8(read_bytes(response, max_size).await?)
+        .map_err(|e| Error::FeedParse(format!("Invalid UTF-8 in response: {e}")))
+}
+
+/// Read a body chunk by chunk and give up as soon as it passes the limit.
 ///
 /// A chunked response announces no length, so the limit has to hold while the
 /// body arrives: a server may send for as long as the timeout allows.
-pub async fn read_text(mut response: Response, max_size: usize) -> Result<String> {
+pub async fn read_bytes(mut response: Response, max_size: usize) -> Result<Vec<u8>> {
     let url = response.url().clone();
     let mut bytes = Vec::new();
 
@@ -133,8 +139,7 @@ pub async fn read_text(mut response: Response, max_size: usize) -> Result<String
         bytes.extend_from_slice(&chunk);
     }
 
-    String::from_utf8(bytes)
-        .map_err(|e| Error::FeedParse(format!("Invalid UTF-8 in response: {e}")))
+    Ok(bytes)
 }
 
 #[cfg(test)]

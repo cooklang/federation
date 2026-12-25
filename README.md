@@ -252,6 +252,22 @@ Environment variables (see `.env.example`):
 
 ## Upgrading
 
+### Input limits release
+
+Nothing to migrate: recipes already stored stay as they are. New limits, all
+well above what the feeds in the federation use:
+
+- **Recipes** over 256 KB, or with more than 10,000 lines or 5,000 ingredients,
+  cookware and timers, are stored but not parsed: the page shows no steps. The
+  log has a `Recipe not parsed` line with the reason.
+- **Titles** are cut to 300 characters and summaries to 2,000. Image and source
+  URLs must be `http(s)` and at most 2,048 bytes; `data:` images are dropped.
+- **Web feeds** may list 10,000 entries. Each feed can store 10,000 recipes and
+  50 MB of content. A crawl that takes over an hour continues on the next run.
+- **GitHub repositories** are indexed up to 5,000 `.cook` files and 20 MB.
+- **Searches** accept 24 ranges and prefixes, 2 phrases of three or more words
+  with `~` (8 words, distance 10), and 32 words per filter value.
+
 ### Recipe Hub API release (search index rebuild required)
 
 This release adds `feed_id`, `indexed_at`, `image_url` and `feed_title` to the

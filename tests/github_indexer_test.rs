@@ -109,11 +109,11 @@ impl FakeRepo {
                 self.repo,
                 path.replace(' ', "%20")
             );
-            self.mount("GET", &raw, content.to_string()).await;
+            self.mount("GET", &raw, content).await;
         }
     }
 
-    async fn mount(&mut self, method: &str, path: &str, body: String) {
+    async fn mount(&mut self, method: &str, path: &str, body: impl AsRef<[u8]>) {
         let mock = self
             .server
             .mock(method, path)
@@ -202,6 +202,27 @@ async fn title_comes_from_metadata_or_a_humanized_filename() {
         h.titles().await,
         vec!["Cottage Cheese Gnocchi", "Tiramisu Brownies Deluxe"]
     );
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_clean_utf8_is_still_indexed() {
+    let h = Harness::new().await;
+    let mut repo = FakeRepo::new("alice", "recipes").await;
+    let marked = "\u{feff}---\ntitle: Marked Soup\n---\nBoil @leek{}.\n";
+    repo.set_files(&[("a.cook", marked), ("b.cook", "")]).await;
+    // Serve bytes that are not UTF-8 for the file mounted last.
+    repo.mocks.pop().unwrap().remove_async().await;
+    repo.mount(
+        "GET",
+        "/alice/recipes/main/b.cook",
+        b"Fry @jalape\xf1o{}.\n",
+    )
+    .await;
+
+    h.indexer(&repo).add_repository(&repo.url()).await.unwrap();
+
+    assert_eq!(h.titles().await, vec!["B", "Marked Soup"]);
+    assert_eq!(h.search_ids("fry").len(), 1);
 }
 
 #[tokio::test]
