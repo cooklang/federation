@@ -1,7 +1,9 @@
 use crate::db::{models::*, DbPool};
 use crate::error::{Error, Result};
+use crate::utils::limits;
 use chrono::Utc;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 
 /// Calculate content hash for deduplication
 ///
@@ -142,6 +144,38 @@ pub async fn find_duplicate_recipes(pool: &DbPool, content_hash: &str) -> Result
     Ok(recipes)
 }
 
+/// The columns of a [`Recipe`] for lists, which show many recipes at once and
+/// none of their content: `content` is always `None` in rows read with these.
+macro_rules! select_for_list {
+    ($rest:literal) => {
+        concat!(
+            "SELECT id, feed_id, external_id, title, source_url, enclosure_url, ",
+            "NULL AS content, summary, servings, total_time_minutes, active_time_minutes, ",
+            "difficulty, image_url, published_at, updated_at, indexed_at, created_at, ",
+            "content_hash, content_etag, content_last_modified, feed_entry_updated, ",
+            "locale, locale_source FROM recipes ",
+            $rest
+        )
+    };
+}
+
+/// A title as stored: see [`limits`].
+fn stored_title(title: &str) -> Cow<'_, str> {
+    limits::shorten(title, limits::MAX_TITLE_CHARS)
+}
+
+/// A summary as stored: see [`limits`].
+fn stored_summary(summary: &Option<String>) -> Option<Cow<'_, str>> {
+    summary
+        .as_deref()
+        .map(|summary| limits::shorten(summary, limits::MAX_SUMMARY_CHARS))
+}
+
+/// An image or source URL as stored: see [`limits`].
+fn stored_url(url: &Option<String>) -> Option<&str> {
+    url.as_deref().and_then(limits::web_url)
+}
+
 /// Create a new recipe
 pub async fn create_recipe(pool: &DbPool, new_recipe: &NewRecipe) -> Result<Recipe> {
     let now = Utc::now();
@@ -160,16 +194,16 @@ pub async fn create_recipe(pool: &DbPool, new_recipe: &NewRecipe) -> Result<Reci
     )
     .bind(new_recipe.feed_id)
     .bind(&new_recipe.external_id)
-    .bind(&new_recipe.title)
-    .bind(&new_recipe.source_url)
+    .bind(stored_title(&new_recipe.title))
+    .bind(stored_url(&new_recipe.source_url))
     .bind(&new_recipe.enclosure_url)
     .bind(&new_recipe.content)
-    .bind(&new_recipe.summary)
+    .bind(stored_summary(&new_recipe.summary))
     .bind(new_recipe.servings)
     .bind(new_recipe.total_time_minutes)
     .bind(new_recipe.active_time_minutes)
     .bind(&new_recipe.difficulty)
-    .bind(&new_recipe.image_url)
+    .bind(stored_url(&new_recipe.image_url))
     .bind(new_recipe.published_at)
     .bind(now)
     .bind(now)
@@ -274,16 +308,16 @@ pub async fn mark_recipe_indexed(pool: &DbPool, recipe_id: i64) -> Result<()> {
     Ok(())
 }
 
-/// List recipes by feed
+/// List recipes by feed, without their content
 pub async fn list_recipes_by_feed(
     pool: &DbPool,
     feed_id: i64,
     limit: i64,
     offset: i64,
 ) -> Result<Vec<Recipe>> {
-    let recipes = sqlx::query_as::<_, Recipe>(
-        "SELECT * FROM recipes WHERE feed_id = ? ORDER BY published_at DESC LIMIT ? OFFSET ?",
-    )
+    let recipes = sqlx::query_as::<_, Recipe>(select_for_list!(
+        "WHERE feed_id = ? ORDER BY published_at DESC LIMIT ? OFFSET ?"
+    ))
     .bind(feed_id)
     .bind(limit)
     .bind(offset)
@@ -310,11 +344,11 @@ pub async fn count_all_recipes(pool: &DbPool) -> Result<i64> {
     Ok(count.0)
 }
 
-/// List all recipes with pagination
+/// List all recipes with pagination, without their content
 pub async fn list_all_recipes(pool: &DbPool, limit: i64, offset: i64) -> Result<Vec<Recipe>> {
-    let recipes = sqlx::query_as::<_, Recipe>(
-        "SELECT * FROM recipes ORDER BY published_at DESC, id DESC LIMIT ? OFFSET ?",
-    )
+    let recipes = sqlx::query_as::<_, Recipe>(select_for_list!(
+        "ORDER BY published_at DESC, id DESC LIMIT ? OFFSET ?"
+    ))
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
@@ -341,11 +375,26 @@ pub async fn list_recipe_ids(pool: &DbPool) -> Result<Vec<i64>> {
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
-/// List recently indexed recipes
+/// The recipes with these ids that still exist, without their content, in the
+/// order of `ids`.
+pub async fn list_recipes_by_ids(pool: &DbPool, ids: &[i64]) -> Result<Vec<Recipe>> {
+    let ids_json = serde_json::to_string(ids).map_err(|e| Error::Internal(e.to_string()))?;
+    let mut recipes = sqlx::query_as::<_, Recipe>(select_for_list!(
+        "WHERE id IN (SELECT value FROM json_each(?))"
+    ))
+    .bind(ids_json)
+    .fetch_all(pool)
+    .await?;
+    recipes.sort_by_key(|recipe| ids.iter().position(|&id| id == recipe.id));
+
+    Ok(recipes)
+}
+
+/// List recently indexed recipes, without their content
 pub async fn list_recently_indexed(pool: &DbPool, limit: i64) -> Result<Vec<Recipe>> {
-    let recipes = sqlx::query_as::<_, Recipe>(
-        "SELECT * FROM recipes WHERE indexed_at IS NOT NULL ORDER BY indexed_at DESC LIMIT ?",
-    )
+    let recipes = sqlx::query_as::<_, Recipe>(select_for_list!(
+        "WHERE indexed_at IS NOT NULL ORDER BY indexed_at DESC LIMIT ?"
+    ))
     .bind(limit)
     .fetch_all(pool)
     .await?;
@@ -388,15 +437,15 @@ pub async fn update_recipe(pool: &DbPool, recipe_id: i64, update: &UpdateRecipe)
         RETURNING *
         "#,
     )
-    .bind(&update.title)
-    .bind(&update.source_url)
+    .bind(update.title.as_deref().map(stored_title))
+    .bind(stored_url(&update.source_url))
     .bind(&update.content)
-    .bind(&update.summary)
+    .bind(stored_summary(&update.summary))
     .bind(update.servings)
     .bind(update.total_time_minutes)
     .bind(update.active_time_minutes)
     .bind(&update.difficulty)
-    .bind(&update.image_url)
+    .bind(stored_url(&update.image_url))
     .bind(update.updated_at.unwrap_or(now))
     .bind(recipe_id)
     .fetch_one(pool)

@@ -5,16 +5,18 @@ use axum::{
     response::{Html, IntoResponse, Response},
 };
 use serde::{Deserialize, Deserializer};
+use std::collections::HashMap;
 use tokio::sync::Semaphore;
 
 use crate::{
     api::filters::FilterParams,
     api::handlers::AppState,
     api::query::ValidatedQuery,
-    db,
+    db::{self, models::Recipe},
     error::Error,
     indexer::filters::{normalize_difficulty, SortOrder},
     indexer::search::{SearchQuery, SearchResults},
+    utils::limits,
     Result,
 };
 
@@ -161,6 +163,39 @@ struct RecipeCardData {
     locale_name: String,
 }
 
+/// Cards for a list page. Limits the fields again, although new recipes are
+/// stored within the limits, because older ones may not be.
+fn recipe_cards(recipes: Vec<Recipe>, mut tags: HashMap<i64, Vec<String>>) -> Vec<RecipeCardData> {
+    let number = |value: Option<i64>| value.map(|n| n.to_string()).unwrap_or_default();
+    let url = |value: Option<String>| {
+        let url = value.as_deref().and_then(limits::web_url);
+        url.unwrap_or_default().to_string()
+    };
+    recipes
+        .into_iter()
+        .map(|recipe| RecipeCardData {
+            id: recipe.id,
+            title: limits::shorten(&recipe.title, limits::MAX_TITLE_CHARS).into_owned(),
+            summary: limits::shorten(
+                recipe.summary.as_deref().unwrap_or_default(),
+                limits::MAX_SUMMARY_CHARS,
+            )
+            .into_owned(),
+            tags: tags.remove(&recipe.id).unwrap_or_default(),
+            servings: number(recipe.servings),
+            total_time_minutes: number(recipe.total_time_minutes),
+            difficulty: recipe.difficulty.unwrap_or_default(),
+            image_url: url(recipe.image_url),
+            source_url: url(recipe.source_url),
+            locale_name: recipe
+                .locale
+                .as_deref()
+                .and_then(crate::indexer::locale::display_name)
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
 #[derive(Deserialize)]
 pub struct SearchParams {
     #[serde(default, deserialize_with = "deserialize_optional_string")]
@@ -302,37 +337,8 @@ pub async fn index(
             let recipe_ids: Vec<i64> = hits.iter().map(|r| r.recipe_id).collect();
             let tags_map = db::tags::get_tags_for_recipes(&state.pool, &recipe_ids).await?;
 
-            let mut results = vec![];
-
-            // Fetch details for each result
-            for result in hits {
-                let recipe = db::recipes::get_recipe(&state.pool, result.recipe_id)
-                    .await
-                    .ok();
-                let tags = tags_map.get(&result.recipe_id).cloned().unwrap_or_default();
-
-                if let Some(r) = recipe {
-                    results.push(RecipeCardData {
-                        id: r.id,
-                        title: r.title,
-                        summary: r.summary.unwrap_or_default(),
-                        tags,
-                        servings: r.servings.map(|s| s.to_string()).unwrap_or_default(),
-                        total_time_minutes: r
-                            .total_time_minutes
-                            .map(|t| t.to_string())
-                            .unwrap_or_default(),
-                        difficulty: r.difficulty.unwrap_or_default(),
-                        image_url: r.image_url.unwrap_or_default(),
-                        source_url: r.source_url.unwrap_or_default(),
-                        locale_name: r
-                            .locale
-                            .as_deref()
-                            .and_then(crate::indexer::locale::display_name)
-                            .unwrap_or_default(),
-                    });
-                }
-            }
+            let recipes = db::recipes::list_recipes_by_ids(&state.pool, &recipe_ids).await?;
+            let results = recipe_cards(recipes, tags_map);
 
             (results, total, total_pages)
         }
@@ -344,31 +350,7 @@ pub async fn index(
         let recipe_ids: Vec<i64> = recipes.iter().map(|r| r.id).collect();
         let tags_map = db::tags::get_tags_for_recipes(&state.pool, &recipe_ids).await?;
 
-        recipes
-            .into_iter()
-            .map(|r| {
-                let tags = tags_map.get(&r.id).cloned().unwrap_or_default();
-                RecipeCardData {
-                    id: r.id,
-                    title: r.title,
-                    summary: r.summary.unwrap_or_default(),
-                    tags,
-                    servings: r.servings.map(|s| s.to_string()).unwrap_or_default(),
-                    total_time_minutes: r
-                        .total_time_minutes
-                        .map(|t| t.to_string())
-                        .unwrap_or_default(),
-                    difficulty: r.difficulty.unwrap_or_default(),
-                    image_url: r.image_url.unwrap_or_default(),
-                    source_url: r.source_url.unwrap_or_default(),
-                    locale_name: r
-                        .locale
-                        .as_deref()
-                        .and_then(crate::indexer::locale::display_name)
-                        .unwrap_or_default(),
-                }
-            })
-            .collect()
+        recipe_cards(recipes, tags_map)
     } else {
         vec![]
     };
@@ -725,33 +707,10 @@ pub async fn feed_recipes_page(
     let tags_map = db::tags::get_tags_for_recipes(&state.pool, &recipe_ids).await?;
 
     // Convert to card data
-    let mut recipe_cards = vec![];
-    for recipe in recipes {
-        let tags = tags_map.get(&recipe.id).cloned().unwrap_or_default();
-
-        recipe_cards.push(RecipeCardData {
-            id: recipe.id,
-            title: recipe.title,
-            summary: recipe.summary.unwrap_or_default(),
-            tags,
-            servings: recipe.servings.map(|s| s.to_string()).unwrap_or_default(),
-            total_time_minutes: recipe
-                .total_time_minutes
-                .map(|t| t.to_string())
-                .unwrap_or_default(),
-            difficulty: recipe.difficulty.unwrap_or_default(),
-            image_url: recipe.image_url.unwrap_or_default(),
-            source_url: recipe.source_url.unwrap_or_default(),
-            locale_name: recipe
-                .locale
-                .as_deref()
-                .and_then(crate::indexer::locale::display_name)
-                .unwrap_or_default(),
-        });
-    }
+    let recipes = recipe_cards(recipes, tags_map);
 
     let template = FeedRecipesTemplate {
-        recipes: recipe_cards,
+        recipes,
         page: params.page,
         total_pages,
         total,
@@ -821,34 +780,10 @@ pub async fn browse_page(
     let tags_map = db::tags::get_tags_for_recipes(&state.pool, &recipe_ids).await?;
 
     // Convert to card data
-    let recipe_cards: Vec<RecipeCardData> = recipes
-        .into_iter()
-        .map(|recipe| {
-            let tags = tags_map.get(&recipe.id).cloned().unwrap_or_default();
-            RecipeCardData {
-                id: recipe.id,
-                title: recipe.title,
-                summary: recipe.summary.unwrap_or_default(),
-                tags,
-                servings: recipe.servings.map(|s| s.to_string()).unwrap_or_default(),
-                total_time_minutes: recipe
-                    .total_time_minutes
-                    .map(|t| t.to_string())
-                    .unwrap_or_default(),
-                difficulty: recipe.difficulty.unwrap_or_default(),
-                image_url: recipe.image_url.unwrap_or_default(),
-                source_url: recipe.source_url.unwrap_or_default(),
-                locale_name: recipe
-                    .locale
-                    .as_deref()
-                    .and_then(crate::indexer::locale::display_name)
-                    .unwrap_or_default(),
-            }
-        })
-        .collect();
+    let recipes = recipe_cards(recipes, tags_map);
 
     let template = BrowseTemplate {
-        recipes: recipe_cards,
+        recipes,
         page: params.page,
         total_pages,
         total,
@@ -961,6 +896,32 @@ mod tests {
             locale_name: String::new(),
             locale_detected: false,
         }
+    }
+
+    #[tokio::test]
+    async fn cards_of_recipes_stored_before_the_limits_are_limited() {
+        let pool = db::init_pool("sqlite::memory:").await.unwrap();
+        db::run_migrations(&pool).await.unwrap();
+        sqlx::query("INSERT INTO feeds (id, url) VALUES (1, 'https://example.com/feed')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO recipes (feed_id, external_id, title, enclosure_url, summary, image_url)
+             VALUES (1, 'a', ?, 'https://example.com/a.cook', ?, ?)",
+        )
+        .bind("t".repeat(1_000_000))
+        .bind("s".repeat(1_000_000))
+        .bind(format!("data:image/png;base64,{}", "A".repeat(1_000_000)))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let recipes = db::recipes::list_all_recipes(&pool, 10, 0).await.unwrap();
+        let card = &recipe_cards(recipes, HashMap::new())[0];
+        assert_eq!(card.title.chars().count(), limits::MAX_TITLE_CHARS);
+        assert_eq!(card.summary.chars().count(), limits::MAX_SUMMARY_CHARS);
+        assert_eq!(card.image_url, "");
     }
 
     /// The text between the JSON-LD `<script>` tag and the first `</script`,

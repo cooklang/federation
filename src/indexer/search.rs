@@ -5,7 +5,7 @@ use crate::indexer::filters::{normalize_difficulty, SearchFilters, SortOrder};
 use crate::indexer::locale::normalize_code;
 use crate::indexer::plain_text::instructions_text;
 use crate::indexer::schema::RecipeSchema;
-use crate::utils::run_blocking;
+use crate::utils::{limits, run_blocking};
 use serde::{Deserialize, Serialize};
 use std::ops::Bound;
 use std::path::Path;
@@ -607,16 +607,20 @@ impl SearchIndex {
     fn result_from_doc(&self, doc: &tantivy::TantivyDocument, score: f32) -> Option<SearchResult> {
         Some(SearchResult {
             recipe_id: stored_i64(doc, self.schema.id)?,
-            title: stored_str(doc, self.schema.title)?,
-            summary: stored_str(doc, self.schema.summary),
+            title: stored_str(doc, self.schema.title, limits::MAX_TITLE_CHARS)?,
+            summary: stored_str(doc, self.schema.summary, limits::MAX_SUMMARY_CHARS),
             score,
-            locale: stored_str(doc, self.schema.locale),
+            locale: stored_str(doc, self.schema.locale, limits::MAX_TITLE_CHARS),
             total_time_minutes: stored_i64(doc, self.schema.total_time),
             servings: stored_i64(doc, self.schema.servings),
-            difficulty: stored_str(doc, self.schema.difficulty),
-            image_url: stored_str(doc, self.schema.image_url),
+            difficulty: stored_str(doc, self.schema.difficulty, limits::MAX_TITLE_CHARS),
+            image_url: doc
+                .get_first(self.schema.image_url)
+                .and_then(|value| value.as_str())
+                .and_then(limits::web_url)
+                .map(str::to_string),
             feed_id: stored_i64(doc, self.schema.feed_id),
-            feed_title: stored_str(doc, self.schema.feed_title),
+            feed_title: stored_str(doc, self.schema.feed_title, limits::MAX_TITLE_CHARS),
         })
     }
 
@@ -753,9 +757,15 @@ fn count_words(text: &str) -> usize {
         .count()
 }
 
-/// First stored string value of `field`, if any.
-fn stored_str(doc: &tantivy::TantivyDocument, field: tantivy::schema::Field) -> Option<String> {
-    doc.get_first(field)?.as_str().map(str::to_string)
+/// First stored string value of `field`, if any, cut to `max_chars`: recipes
+/// indexed before there were limits can have longer ones.
+fn stored_str(
+    doc: &tantivy::TantivyDocument,
+    field: tantivy::schema::Field,
+    max_chars: usize,
+) -> Option<String> {
+    let text = doc.get_first(field)?.as_str()?;
+    Some(limits::shorten(text, max_chars).into_owned())
 }
 
 /// First stored i64 value of `field`, if any.

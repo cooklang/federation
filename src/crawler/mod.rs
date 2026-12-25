@@ -12,7 +12,7 @@ use crate::indexer::extras::reindex_recipes;
 use crate::indexer::recipe_facts::{allowed_difficulty, RecipeFacts};
 use crate::indexer::search::SearchIndex;
 use crate::indexer::{parse_cooklang_full, ParsedRecipeData};
-use crate::utils::{run_blocking, validation};
+use crate::utils::{limits, run_blocking, validation};
 use fetcher::{http_date, FetchOutcome, Fetcher, RateLimiter};
 use parser::{parse_feed, ParsedEntry};
 use std::collections::HashMap;
@@ -181,7 +181,7 @@ impl Crawler {
         if feed.title.is_none() {
             if let Some(title) = &parsed_feed.title {
                 sqlx::query("UPDATE feeds SET title = ? WHERE id = ?")
-                    .bind(title)
+                    .bind(limits::shorten(title, limits::MAX_TITLE_CHARS))
                     .bind(feed.id)
                     .execute(pool)
                     .await?;
@@ -190,7 +190,7 @@ impl Crawler {
         if feed.author.is_none() {
             if let Some(author) = &parsed_feed.author {
                 sqlx::query("UPDATE feeds SET author = ? WHERE id = ?")
-                    .bind(author)
+                    .bind(limits::shorten(author, limits::MAX_TITLE_CHARS))
                     .bind(feed.id)
                     .execute(pool)
                     .await?;
@@ -216,7 +216,8 @@ impl Crawler {
                 }
                 Ok(ProcessResult::Skipped) => skipped_recipes += 1,
                 Err(e) => {
-                    warn!("Failed to process entry {}: {}", entry.id, e);
+                    let id = limits::shorten(&entry.id, 200);
+                    warn!("Failed to process entry {}: {}", id, e);
                 }
             }
         }
@@ -249,7 +250,13 @@ impl Crawler {
         let enclosure_url = entry
             .enclosure_url
             .as_ref()
-            .ok_or_else(|| Error::Validation(format!("Entry {} has no enclosure URL", entry.id)))?;
+            .ok_or_else(|| Error::Validation("no enclosure URL".to_string()))?;
+        if entry.id.len().max(enclosure_url.len()) > limits::MAX_URL_BYTES {
+            return Err(Error::Validation(format!(
+                "the id or enclosure URL is longer than {} bytes",
+                limits::MAX_URL_BYTES
+            )));
+        }
 
         // Check if recipe already exists
         let existing_recipe =
@@ -522,11 +529,12 @@ async fn store_entry(
                 .as_ref()
                 .and_then(|parsed| parsed.metadata.as_ref())
                 .and_then(|m| m.image.clone());
+            let resolve = |img: String| resolve_image_url(&img, enclosure_url);
             let image_url = entry
                 .image_url
                 .clone()
-                .or(metadata_image)
-                .and_then(|img| resolve_image_url(&img, enclosure_url));
+                .and_then(resolve)
+                .or_else(|| metadata_image.and_then(resolve));
 
             // Create new recipe
             let new_recipe = NewRecipe {
@@ -542,7 +550,9 @@ async fn store_entry(
                 active_time_minutes: entry.metadata.active_time,
                 difficulty: facts.difficulty.clone(),
                 image_url,
-                published_at: entry.published,
+                // Lists are sorted by this date, so one in the future would
+                // keep the recipe on top.
+                published_at: entry.published.map(|date| date.min(chrono::Utc::now())),
                 content_hash,
                 content_etag,
                 content_last_modified: content_last_modified_dt,
@@ -1055,6 +1065,60 @@ mod tests {
             ingredient_names(&pool, recipe_id_of(result)).await,
             vec!["beef", "peanut"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_feed_recipe_is_stored_within_the_card_limits() {
+        let (pool, _) = seeded_pool().await;
+        let feed = db::feeds::get_feed_by_url(&pool, "https://example.com/feed.xml")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut entry = entry_with(crate::crawler::parser::RecipeMetadata::default());
+        entry.title = "ä".repeat(1_000);
+        entry.summary = Some("ü".repeat(100_000));
+        entry.source_url = Some(format!("https://example.com/{}", "a".repeat(10_000)));
+        entry.image_url = Some(format!("data:image/png;base64,{}", "A".repeat(10_000)));
+        entry.published = Some(chrono::Utc::now() + chrono::Duration::days(3_650));
+
+        let result = store_entry(
+            &pool,
+            feed.id,
+            &entry,
+            "https://example.com/stew.cook",
+            None,
+            fetched("---\nimage: stew.jpg\n---\nSimmer.\n"),
+        )
+        .await
+        .unwrap();
+
+        let recipe = db::recipes::get_recipe(&pool, recipe_id_of(result))
+            .await
+            .unwrap();
+        assert_eq!(recipe.title.chars().count(), limits::MAX_TITLE_CHARS);
+        assert_eq!(
+            recipe.summary.unwrap().chars().count(),
+            limits::MAX_SUMMARY_CHARS
+        );
+        assert_eq!(recipe.source_url, None);
+        // The recipe's own image stands in for the refused one.
+        assert_eq!(
+            recipe.image_url.as_deref(),
+            Some("https://example.com/stew.jpg")
+        );
+        assert!(recipe.published_at.unwrap() <= chrono::Utc::now());
+
+        // Lists leave the content out, and look-ups by id keep the given order.
+        let listed = db::recipes::list_all_recipes(&pool, 10, 0).await.unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|r| r.content.is_none()));
+        let mut ids: Vec<i64> = listed.iter().map(|r| r.id).collect();
+        ids.sort();
+        ids.reverse();
+        let by_id = db::recipes::list_recipes_by_ids(&pool, &[ids[0], 999, ids[1]])
+            .await
+            .unwrap();
+        assert_eq!(by_id.iter().map(|r| r.id).collect::<Vec<_>>(), ids);
     }
 
     #[tokio::test]
