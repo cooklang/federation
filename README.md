@@ -146,12 +146,17 @@ cargo run -- search "pasta AND tags:italian AND total_time:[0 TO 30]"
 cargo run -- download 123 --output ./recipes
 ```
 
+An existing file of the same name is kept; `--force` replaces it.
+
 ### Publish your recipes
 
 ```bash
-# Generate an Atom feed from .cook files
-cargo run -- publish --input ./my-recipes --output feed.xml
+# Generate an Atom feed from .cook files. --base-url is the public URL of the
+# folder you will upload the feed and the .cook files to.
+cargo run -- publish --input ./my-recipes --output feed.xml --base-url https://your-site.com/recipes
 ```
+
+Titles, tags and descriptions come from the YAML frontmatter of each recipe.
 
 ### Backfill recipe locales
 
@@ -478,15 +483,10 @@ To make your recipes discoverable:
 1. Create `.cook` files in a directory
 2. Generate an Atom feed:
    ```bash
-   cargo run -- publish --input ./recipes --output feed.xml
+   cargo run -- publish --input ./recipes --output feed.xml --base-url https://your-site.com/recipes
    ```
-3. Host the feed and .cook files at a public URL
-4. Add your feed to a federation server:
-   ```bash
-   curl -X POST http://localhost:3000/api/feeds \
-     -H "Content-Type: application/json" \
-     -d '{"url": "https://your-site.com/feed.xml"}'
-   ```
+3. Upload the feed and the .cook files to that URL
+4. Add your feed to `config/feeds.yaml` in a pull request (see `config/README.md`)
 
 ## License
 

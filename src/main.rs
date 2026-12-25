@@ -51,11 +51,19 @@ async fn main() -> Result<()> {
         } => {
             search_recipes(settings, query, tags, max_time).await?;
         }
-        Commands::Download { recipe_id, output } => {
-            download_recipe(settings, recipe_id, output).await?;
+        Commands::Download {
+            recipe_id,
+            output,
+            force,
+        } => {
+            download_recipe(settings, recipe_id, output, force).await?;
         }
-        Commands::Publish { input, output } => {
-            publish_recipes(input, output).await?;
+        Commands::Publish {
+            input,
+            output,
+            base_url,
+        } => {
+            publish_recipes(input, output, base_url).await?;
         }
         Commands::Validate { url } => {
             validate_feed(url).await?;
@@ -284,17 +292,22 @@ async fn search_recipes(
     federation::cli::commands::search(&server_url, &query, tags, max_time).await
 }
 
-async fn download_recipe(settings: Settings, recipe_id: i64, output: Option<String>) -> Result<()> {
+async fn download_recipe(
+    settings: Settings,
+    recipe_id: i64,
+    output: Option<String>,
+    force: bool,
+) -> Result<()> {
     let server_url = settings
         .server
         .external_url
         .unwrap_or_else(|| format!("http://{}:{}", settings.server.host, settings.server.port));
 
-    federation::cli::commands::download(&server_url, recipe_id, output).await
+    federation::cli::commands::download(&server_url, recipe_id, output, force).await
 }
 
-async fn publish_recipes(input: String, output: String) -> Result<()> {
-    federation::cli::commands::publish(&input, &output, None, None).await
+async fn publish_recipes(input: String, output: String, base_url: String) -> Result<()> {
+    federation::cli::commands::publish(&input, &output, &base_url, None, None).await
 }
 
 async fn validate_feed(url: String) -> Result<()> {

@@ -26,7 +26,7 @@ pub enum Commands {
         host: Option<String>,
     },
 
-    /// Search for recipes (to be implemented in Phase 6)
+    /// Search for recipes
     Search {
         /// Search query
         query: String,
@@ -40,7 +40,7 @@ pub enum Commands {
         max_time: Option<i64>,
     },
 
-    /// Download a recipe (to be implemented in Phase 6)
+    /// Download a recipe
     Download {
         /// Recipe ID
         recipe_id: i64,
@@ -48,9 +48,13 @@ pub enum Commands {
         /// Output directory
         #[arg(short, long)]
         output: Option<String>,
+
+        /// Replace the file if it exists
+        #[arg(long)]
+        force: bool,
     },
 
-    /// Publish recipes as a feed (to be implemented in Phase 6)
+    /// Publish recipes as a feed
     Publish {
         /// Input directory containing .cook files
         #[arg(short, long)]
@@ -59,6 +63,10 @@ pub enum Commands {
         /// Output feed file
         #[arg(short, long)]
         output: String,
+
+        /// Public URL of the folder that will hold the feed and the .cook files
+        #[arg(short, long)]
+        base_url: String,
     },
 
     /// Run database migrations

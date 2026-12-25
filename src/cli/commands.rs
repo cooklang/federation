@@ -2,6 +2,7 @@ use crate::utils::feed_validation::validate_feed_url;
 use crate::{Error, Result};
 use reqwest::Client;
 use serde::Deserialize;
+use std::io::Write;
 use std::path::Path;
 use tracing::{info, warn};
 
@@ -41,7 +42,15 @@ pub async fn search(
 }
 
 /// Download a recipe by ID
-pub async fn download(server_url: &str, recipe_id: i64, output_dir: Option<String>) -> Result<()> {
+///
+/// The file is named after the recipe's title, which its publisher chooses, so
+/// an existing file is replaced only with `force`.
+pub async fn download(
+    server_url: &str,
+    recipe_id: i64,
+    output_dir: Option<String>,
+    force: bool,
+) -> Result<()> {
     let client = Client::new();
 
     // Get recipe details first
@@ -82,27 +91,48 @@ pub async fn download(server_url: &str, recipe_id: i64, output_dir: Option<Strin
     };
 
     // Write to file
-    std::fs::write(&output_path, content)?;
+    if force {
+        std::fs::write(&output_path, content)?;
+    } else {
+        std::fs::File::create_new(&output_path)
+            .and_then(|mut file| file.write_all(content.as_bytes()))
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::AlreadyExists => Error::Validation(format!(
+                    "{} already exists: use --force to replace it",
+                    output_path.display()
+                )),
+                _ => Error::Io(e),
+            })?;
+    }
 
     println!("✓ Downloaded: {}", output_path.display());
-    println!("  Title: {}", recipe.title);
+    println!("  Title: {}", printable(&recipe.title));
     if let Some(summary) = &recipe.summary {
         if !summary.is_empty() {
-            println!("  Summary: {summary}");
+            println!("  Summary: {}", printable(summary));
         }
     }
 
     Ok(())
 }
 
-/// Publish recipes from a directory as an Atom feed
+/// Publish recipes from a directory as an Atom feed. `base_url` is the public
+/// URL of the folder that will hold the feed and the `.cook` files.
 pub async fn publish(
     input_dir: &str,
     output_file: &str,
+    base_url: &str,
     author_name: Option<String>,
     feed_title: Option<String>,
 ) -> Result<()> {
     use std::fs;
+
+    let base_url = base_url.trim_end_matches('/');
+    if crate::utils::limits::web_url(base_url).is_none() || url::Url::parse(base_url).is_err() {
+        return Err(Error::Validation(format!(
+            "Base URL must be an http(s) URL: {base_url}"
+        )));
+    }
 
     let input_path = Path::new(input_dir);
 
@@ -137,12 +167,20 @@ pub async fn publish(
         ));
     }
 
+    // Directories are listed in no particular order
+    recipes.sort();
+
     // Generate Atom feed
+    let feed_name = Path::new(output_file)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("feed.xml");
     let feed_xml = generate_atom_feed(
         &recipes,
         &author_name.unwrap_or_else(|| "Unknown".to_string()),
         &feed_title.unwrap_or_else(|| "Recipe Collection".to_string()),
-        input_dir,
+        &format!("{base_url}/"),
+        feed_name,
     );
 
     // Write feed file
@@ -151,7 +189,7 @@ pub async fn publish(
     println!("✓ Generated feed: {output_file}");
     println!("  Recipes: {}", recipes.len());
     println!("\nTo publish:");
-    println!("  1. Host this feed at a public URL");
+    println!("  1. Upload the feed and the .cook files to {base_url}/");
     println!("  2. Add the feed URL to a federation server");
 
     Ok(())
@@ -208,8 +246,8 @@ fn print_search_results(results: &SearchResponse) {
         println!(
             "{:<5} {:<50} {:<20}",
             recipe.id,
-            truncate(&recipe.title, 48),
-            truncate(&tags, 18)
+            truncate(&printable(&recipe.title), 48),
+            truncate(&printable(&tags), 18)
         );
     }
 
@@ -218,6 +256,19 @@ fn print_search_results(results: &SearchResponse) {
         results.pagination.page, results.pagination.total_pages
     );
     println!("\nTo download a recipe: federation download <ID>");
+}
+
+/// Text from a server or feed for the terminal, without the control characters
+/// that move the cursor, change colours or reverse the text.
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\n' | '\r' | '\t' => ' ',
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => '\u{FFFD}',
+            c if c.is_control() => '\u{FFFD}',
+            c => c,
+        })
+        .collect()
 }
 
 fn truncate(s: &str, max_len: usize) -> String {
@@ -229,52 +280,47 @@ fn truncate(s: &str, max_len: usize) -> String {
     }
 }
 
+/// `base_url` ends with a slash.
 fn generate_atom_feed(
     recipes: &[(String, String)],
     author: &str,
     title: &str,
     base_url: &str,
+    feed_name: &str,
 ) -> String {
-    use chrono::Utc;
-
-    let now = Utc::now().to_rfc3339();
+    let now = chrono::Utc::now().to_rfc3339();
+    let link = |file: &str| escape_xml(&format!("{base_url}{}", urlencoding::encode(file)));
+    let feed_url = link(feed_name);
 
     let mut feed = format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
   <title>{}</title>
-  <link href="{}/feed.xml" rel="self"/>
-  <updated>{}</updated>
+  <link href="{feed_url}" rel="self"/>
+  <updated>{now}</updated>
   <author>
     <name>{}</name>
   </author>
-  <id>urn:uuid:{}</id>
+  <id>{feed_url}</id>
 "#,
         escape_xml(title),
-        escape_xml(base_url),
-        now,
         escape_xml(author),
-        uuid::Uuid::new_v4()
     );
 
     for (filename, content) in recipes {
-        // Parse recipe metadata
         let (recipe_title, tags, summary) = parse_recipe_metadata(content, filename);
+        let recipe_url = link(&format!("{filename}.cook"));
 
         feed.push_str(&format!(
             r#"
   <entry>
-    <id>recipe-{}</id>
+    <id>{recipe_url}</id>
     <title>{}</title>
-    <link href="{}/{}.cook" rel="enclosure"/>
-    <updated>{}</updated>
+    <link href="{recipe_url}" rel="enclosure"/>
+    <updated>{now}</updated>
     <summary>{}</summary>
 "#,
-            filename,
             escape_xml(&recipe_title),
-            escape_xml(base_url),
-            filename,
-            now,
             escape_xml(&summary)
         ));
 
@@ -289,43 +335,28 @@ fn generate_atom_feed(
     feed
 }
 
+/// Title, tags and summary of a recipe: what its metadata says, else a readable
+/// version of the file name.
 fn parse_recipe_metadata(content: &str, filename: &str) -> (String, Vec<String>, String) {
-    let mut title = filename.replace(['-', '_'], " ");
-    let mut tags = Vec::new();
-    let mut summary = String::new();
-
-    for line in content.lines() {
-        if let Some(meta) = line.strip_prefix(">>") {
-            let meta = meta.trim();
-            if let Some((key, value)) = meta.split_once(':') {
-                let key = key.trim().to_lowercase();
-                let value = value.trim();
-
-                match key.as_str() {
-                    "title" => title = value.to_string(),
-                    "tags" => {
-                        tags = value
-                            .split(',')
-                            .map(|t| t.trim().to_string())
-                            .filter(|t| !t.is_empty())
-                            .collect();
-                    }
-                    "summary" | "description" => summary = value.to_string(),
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    if summary.is_empty() {
-        summary = format!("Recipe: {title}");
-    }
+    let parsed = crate::indexer::parse_cooklang_full(content)
+        .inspect_err(|e| warn!("No metadata from {}.cook: {}", filename, e))
+        .ok();
+    let title = crate::github::indexer::recipe_title(parsed.as_ref(), &format!("{filename}.cook"));
+    let metadata = parsed.and_then(|parsed| parsed.metadata);
+    let summary = metadata
+        .as_ref()
+        .and_then(|metadata| metadata.description.clone())
+        .filter(|description| !description.trim().is_empty())
+        .unwrap_or_else(|| format!("Recipe: {title}"));
+    let tags = metadata.map(|metadata| metadata.tags).unwrap_or_default();
 
     (title, tags, summary)
 }
 
 fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;")
+    // XML has no way to write the other control characters
+    s.replace(|c: char| c.is_control() && !matches!(c, '\n' | '\t'), "")
+        .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
@@ -336,21 +367,27 @@ fn escape_xml(s: &str) -> String {
 pub async fn validate_feed(url: &str) -> Result<()> {
     match validate_feed_url(url).await {
         Ok(info) => {
-            println!("\x1b[32m\u{2713}\x1b[0m Valid feed: \"{}\"", info.title);
+            println!(
+                "\x1b[32m\u{2713}\x1b[0m Valid feed: \"{}\"",
+                printable(&info.title)
+            );
             println!("  Type: {}", info.feed_type);
             println!("  Entries: {}", info.entry_count);
 
             if !info.sample_entries.is_empty() {
                 println!("  Sample entries:");
                 for entry in &info.sample_entries {
-                    println!("    - {}", entry);
+                    println!("    - {}", printable(entry));
                 }
             }
 
             Ok(())
         }
         Err(e) => {
-            println!("\x1b[31m\u{2717}\x1b[0m Invalid feed: {}", e);
+            println!(
+                "\x1b[31m\u{2717}\x1b[0m Invalid feed: {}",
+                printable(&e.to_string())
+            );
             Err(e)
         }
     }
@@ -736,4 +773,90 @@ pub async fn cleanup_recipes(
 
     search_index.commit(&mut writer)?;
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_text_has_no_control_characters() {
+        assert_eq!(
+            printable("Käse\u{1b}[31m\nred\u{202e}"),
+            "Käse\u{FFFD}[31m red\u{FFFD}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_download_does_not_replace_a_file_unless_forced() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/api/recipes/1")
+            .with_body(r#"{"id": 1, "title": "Soup", "summary": null}"#)
+            .create_async()
+            .await;
+        server
+            .mock("GET", "/api/recipes/1/download")
+            .with_body("Boil @water{}.")
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let output = || Some(dir.path().to_str().unwrap().to_string());
+        let file = dir.path().join("Soup.cook");
+        let read = || std::fs::read_to_string(&file).unwrap();
+
+        download(&server.url(), 1, output(), false).await.unwrap();
+        assert_eq!(read(), "Boil @water{}.");
+
+        std::fs::write(&file, "my own").unwrap();
+        let error = download(&server.url(), 1, output(), false)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("--force"), "{error}");
+        assert_eq!(read(), "my own");
+
+        download(&server.url(), 1, output(), true).await.unwrap();
+        assert_eq!(read(), "Boil @water{}.");
+    }
+
+    #[tokio::test]
+    async fn a_published_feed_is_valid_and_has_public_links_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().to_str().unwrap();
+        std::fs::write(
+            dir.path().join("a & b <x>.cook"),
+            "---\ntitle: Nice Soup\ntags: [soup, easy]\ndescription: Warm & good\n---\nBoil @water{}.\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("plain-rice.cook"), "Boil @rice{}.\n").unwrap();
+        let output = dir.path().join("my feed.xml");
+
+        publish(
+            input,
+            output.to_str().unwrap(),
+            "https://example.com/recipes/",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let xml = std::fs::read_to_string(&output).unwrap();
+        assert!(!xml.contains(input), "{xml}");
+        assert!(xml.contains("https://example.com/recipes/my%20feed.xml"));
+        let feed = crate::crawler::parser::parse_feed(&xml).unwrap();
+        assert_eq!(feed.entries.len(), 2);
+        let soup = &feed.entries[0];
+        assert_eq!(soup.title, "Nice Soup");
+        assert_eq!(soup.tags, vec!["soup", "easy"]);
+        assert_eq!(soup.summary.as_deref(), Some("Warm & good"));
+        assert_eq!(
+            soup.enclosure_url.as_deref(),
+            Some("https://example.com/recipes/a%20%26%20b%20%3Cx%3E.cook")
+        );
+        assert_eq!(feed.entries[1].title, "Plain Rice");
+
+        let error = publish(input, "unused.xml", input, None, None).await;
+        assert!(error.is_err(), "a folder is no base URL");
+    }
 }
