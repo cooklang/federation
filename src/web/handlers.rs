@@ -5,6 +5,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
 };
 use serde::{Deserialize, Deserializer};
+use tokio::sync::Semaphore;
 
 use crate::{
     api::filters::FilterParams,
@@ -212,6 +213,7 @@ pub async fn index(
     // the page is re-rendered with the message next to the search box and the
     // input kept, instead of the API's JSON error body.
     let mut error_message = String::new();
+    let mut error_status = StatusCode::BAD_REQUEST;
     let params = match params {
         Ok(ValidatedQuery(params)) => params,
         Err(Error::Validation(message)) => {
@@ -262,13 +264,22 @@ pub async fn index(
                 limit: state.settings.pagination.web_default_limit,
                 locale: params.locale.clone(),
             };
-            match state.search_index.search_with(
-                &search_query,
-                filters,
-                *sort,
-                state.settings.pagination.max_search_results,
-            ) {
+            let search = state
+                .search_index
+                .search_in_background(
+                    search_query,
+                    filters.clone(),
+                    *sort,
+                    state.settings.pagination.max_search_results,
+                )
+                .await;
+            match search {
                 Ok(results) => Some(results),
+                Err(Error::Unavailable(message)) => {
+                    error_message = message;
+                    error_status = StatusCode::SERVICE_UNAVAILABLE;
+                    None
+                }
                 Err(Error::Validation(message)) => {
                     error_message = message;
                     None
@@ -378,7 +389,7 @@ pub async fn index(
     let status = if error_message.is_empty() {
         StatusCode::OK
     } else {
-        StatusCode::BAD_REQUEST
+        error_status
     };
 
     let template = SearchTemplate {
@@ -877,11 +888,18 @@ pub struct ValidateParams {
     url: String,
 }
 
+/// Feeds validated at the same time. Each one holds a connection and up to a
+/// whole feed in memory.
+static VALIDATIONS: Semaphore = Semaphore::const_new(32);
+
 /// GET /validate - Validate feed page
 pub async fn validate_page(Query(params): Query<ValidateParams>) -> Result<impl IntoResponse> {
     let result = if params.url.is_empty() {
         None
     } else {
+        let _slot = VALIDATIONS.try_acquire().map_err(|_| {
+            Error::Unavailable("Too many feeds are being validated, try again shortly".to_string())
+        })?;
         Some(
             match crate::utils::feed_validation::validate_feed_url(&params.url).await {
                 Ok(info) => ValidateResult {

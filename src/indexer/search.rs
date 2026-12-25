@@ -5,16 +5,21 @@ use crate::indexer::filters::{normalize_difficulty, SearchFilters, SortOrder};
 use crate::indexer::locale::normalize_code;
 use crate::indexer::plain_text::instructions_text;
 use crate::indexer::schema::RecipeSchema;
+use crate::utils::run_blocking;
 use serde::{Deserialize, Serialize};
 use std::ops::Bound;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 use tantivy::collector::{Count, TopDocs};
 use tantivy::query::{
     BooleanQuery, ConstScoreQuery, Occur, PhraseQuery, Query, QueryParser, RangeQuery, TermQuery,
 };
+use tantivy::query_grammar::{UserInputAst, UserInputLeaf};
 use tantivy::schema::{IndexRecordOption, Value};
 use tantivy::tokenizer::TokenStream;
 use tantivy::{doc, DocAddress, Index, IndexReader, IndexWriter, ReloadPolicy, Term};
+use tokio::sync::Semaphore;
 use tracing::{debug, info};
 
 pub struct SearchIndex {
@@ -25,7 +30,12 @@ pub struct SearchIndex {
     /// index; without this gate a second caller (crawler vs GitHub indexer)
     /// fails with a lock error instead of waiting its turn.
     writer_gate: tokio::sync::Mutex<()>,
+    /// One slot per CPU core for [`Self::search_in_background`].
+    search_slots: Arc<Semaphore>,
 }
+
+/// How long a visitor's search may take, waiting for a slot included.
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// An index writer that holds the in-process writer gate until dropped.
 /// Derefs to [`IndexWriter`], so `&mut locked` can be passed wherever
@@ -130,6 +140,9 @@ impl SearchIndex {
             reader,
             schema,
             writer_gate: tokio::sync::Mutex::new(()),
+            search_slots: Arc::new(Semaphore::new(
+                std::thread::available_parallelism().map_or(2, |cores| cores.get()),
+            )),
         })
     }
 
@@ -292,6 +305,38 @@ impl SearchIndex {
             SortOrder::Relevance,
             max_limit,
         )
+    }
+
+    /// [`Self::search_with`] for requests: runs on a blocking thread, as many at
+    /// a time as there are CPU cores, and fails with [`Error::Unavailable`]
+    /// after [`SEARCH_TIMEOUT`]. A running search cannot be interrupted, so it
+    /// keeps its slot until it ends, even when nobody waits for it any more.
+    pub async fn search_in_background(
+        self: &Arc<Self>,
+        query: SearchQuery,
+        filters: SearchFilters,
+        sort: SortOrder,
+        max_limit: usize,
+    ) -> Result<SearchResults> {
+        let search = async {
+            let slot = Arc::clone(&self.search_slots)
+                .acquire_owned()
+                .await
+                .map_err(|e| Error::Internal(format!("Search slots closed: {e}")))?;
+            let index = Arc::clone(self);
+            run_blocking(move || {
+                let _slot = slot;
+                index.search_with(&query, &filters, sort, max_limit)
+            })
+            .await?
+        };
+        tokio::time::timeout(SEARCH_TIMEOUT, search)
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::Unavailable(
+                    "Search is busy, try again shortly".to_string(),
+                ))
+            })
     }
 
     /// Search with structured filters ANDed onto the parsed query string,
@@ -537,6 +582,12 @@ impl SearchIndex {
             });
         }
 
+        if terms.len() > MAX_FILTER_WORDS {
+            return Err(Error::Validation(format!(
+                "a filter value accepts at most {MAX_FILTER_WORDS} words"
+            )));
+        }
+
         Ok(match terms.len() {
             0 => None,
             1 => Some(
@@ -613,8 +664,22 @@ const MAX_QUERY_WORDS: usize = 50;
 /// the whole process instead of failing the request.
 const MAX_QUERY_NESTING: usize = 32;
 
+/// Most words one value of a structured filter accepts. The longest names in
+/// real recipes have about 16.
+const MAX_FILTER_WORDS: usize = 32;
+
+/// Most ranges (`[a TO b]`, `>5`) plus prefixes (`"olive oi"*`) a free-text
+/// query accepts. Each one can match a large part of the index's terms.
+const MAX_QUERY_SCANS: usize = 24;
+
+/// Limits of a phrase with slop (`"garlic pasta"~3`). Tantivy tries the ways to
+/// place the words within the slop, which grows with both numbers. A pair of
+/// words is cheap at any distance, so the limits do not apply to it.
+const MAX_SLOP_WORDS: usize = 8;
+const MAX_SLOP: u32 = 10;
+
 /// Reject a free-text query that is unsafe to hand to Tantivy's recursive
-/// parser, or too expensive to run. Both counts are taken over the raw text, so
+/// parser, or too expensive to run. The first counts are taken over the raw text, so
 /// they can only overestimate what the parser sees:
 ///
 /// - Every `(` and `NOT` counts, rather than the current depth. A `)` inside
@@ -633,16 +698,59 @@ fn check_query_bounds(q: &str) -> Result<()> {
             "Invalid query: at most {MAX_QUERY_NESTING} opening parentheses and NOT operators are accepted"
         )));
     }
-    let words = q
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .count();
-    if words > MAX_QUERY_WORDS {
+    if count_words(q) > MAX_QUERY_WORDS {
         return Err(Error::Validation(format!(
             "Invalid query: at most {MAX_QUERY_WORDS} words are accepted"
         )));
     }
+    // Safe to parse now, so the rest is judged on what the parser makes of it.
+    // A query it cannot parse is reported by the caller.
+    match tantivy::query_grammar::parse_query(q) {
+        Ok(ast) => check_query_cost(&ast, &mut 0),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Reject the operators that are too expensive to run. `scans` counts the
+/// ranges and prefixes seen so far. The nesting limit bounds the recursion.
+fn check_query_cost(ast: &UserInputAst, scans: &mut usize) -> Result<()> {
+    let leaf = match ast {
+        UserInputAst::Clause(clauses) => {
+            return clauses
+                .iter()
+                .try_for_each(|(_, clause)| check_query_cost(clause, scans))
+        }
+        UserInputAst::Boost(boosted, _) => return check_query_cost(boosted, scans),
+        UserInputAst::Leaf(leaf) => leaf,
+    };
+    match &**leaf {
+        UserInputLeaf::Range { .. } => *scans += 1,
+        UserInputLeaf::Literal(literal) => {
+            *scans += usize::from(literal.prefix);
+            let words = count_words(&literal.phrase);
+            if literal.slop > 0 && words > 2 && (words > MAX_SLOP_WORDS || literal.slop > MAX_SLOP)
+            {
+                return Err(Error::Validation(format!(
+                    "Invalid query: a phrase with ~ accepts at most {MAX_SLOP_WORDS} words \
+                     and a distance of {MAX_SLOP}"
+                )));
+            }
+        }
+        _ => {}
+    }
+    if *scans > MAX_QUERY_SCANS {
+        return Err(Error::Validation(format!(
+            "Invalid query: at most {MAX_QUERY_SCANS} ranges and prefixes are accepted"
+        )));
+    }
     Ok(())
+}
+
+/// Words the way the index tokenizer splits them.
+fn count_words(text: &str) -> usize {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .count()
 }
 
 /// First stored string value of `field`, if any.
@@ -2177,6 +2285,86 @@ mod filter_tests {
         ] {
             assert!(refusal(&f, &q).contains("words"), "{q}");
         }
+    }
+
+    #[test]
+    fn expensive_operators_are_limited() {
+        let f = corpus();
+        let words = |n: usize| vec!["lemon"; n].join(" ");
+
+        for q in [
+            format!("\"{}\"~1", words(MAX_SLOP_WORDS + 1)),
+            format!("\"{}\"~{}", words(3), MAX_SLOP + 1),
+            format!("dinner OR (title:\"{}\"~99^2)", words(3)),
+        ] {
+            assert!(refusal(&f, &q).contains("phrase with ~"), "{q}");
+        }
+
+        // All different, because the parser drops exact repeats.
+        let marks: Vec<char> = ('a'..='z').take(MAX_QUERY_SCANS + 1).collect();
+        let ranges = marks.iter().map(|c| format!("title:>{c} "));
+        let prefixes = marks.iter().map(|c| format!("\"b {c}\"* "));
+        for q in [
+            ranges.clone().collect::<String>(),
+            prefixes.clone().collect(),
+            ranges.take(20).chain(prefixes.take(5)).collect(),
+        ] {
+            assert!(refusal(&f, &q).contains("ranges and prefixes"), "{q}");
+        }
+
+        assert!(refusal(&f, "title:/lem.*/").contains("Regex"));
+    }
+
+    #[test]
+    fn useful_phrases_with_slop_are_searched() {
+        let f = corpus();
+        let all = SearchFilters::default();
+        for q in [
+            "\"lemon garlic\"~99999",
+            "\"one two three four five\"~1",
+            "\"one two three\"~10",
+        ] {
+            ids(&f, q, None, &all);
+        }
+    }
+
+    #[test]
+    fn a_filter_value_has_a_word_limit() {
+        let f = corpus();
+        let search = |words: usize| {
+            let filters = SearchFilters {
+                include_ingredients: vec![vec!["lemon"; words].join(" ")],
+                ..SearchFilters::default()
+            };
+            f.index
+                .search_with(&query("", None), &filters, SortOrder::Relevance, 100)
+        };
+        assert!(search(MAX_FILTER_WORDS).is_ok());
+        assert!(matches!(
+            search(MAX_FILTER_WORDS + 1),
+            Err(Error::Validation(_))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_search_that_gets_no_slot_in_time_is_unavailable() {
+        let dir = tempdir().unwrap();
+        let index = Arc::new(SearchIndex::new(dir.path()).unwrap());
+        let search = || {
+            index.search_in_background(
+                query("lemon", None),
+                SearchFilters::default(),
+                SortOrder::Relevance,
+                100,
+            )
+        };
+
+        let slots = index.search_slots.available_permits() as u32;
+        let taken = index.search_slots.acquire_many(slots).await.unwrap();
+        assert!(matches!(search().await, Err(Error::Unavailable(_))));
+        drop(taken);
+        tokio::time::resume();
+        assert_eq!(search().await.unwrap().total, 0);
     }
 
     #[test]

@@ -40,12 +40,16 @@ pub async fn search_recipes(
     };
 
     // Execute search
-    let results = state.search_index.search_with(
-        &query,
-        &filters,
-        sort,
-        state.settings.pagination.max_search_results,
-    )?;
+    let limit = query.limit;
+    let results = state
+        .search_index
+        .search_in_background(
+            query,
+            filters,
+            sort,
+            state.settings.pagination.max_search_results,
+        )
+        .await?;
 
     // Batch fetch tags for all recipes (avoid N+1 query problem)
     let recipe_ids: Vec<i64> = results.results.iter().map(|r| r.recipe_id).collect();
@@ -76,7 +80,7 @@ pub async fn search_recipes(
         results: recipe_cards,
         pagination: Pagination {
             page: results.page,
-            limit: query.limit,
+            limit,
             total: results.total,
             total_pages: results.total_pages,
         },

@@ -75,7 +75,11 @@ async fn router(api_rate_limit: u64) -> (Router, TempDir) {
 
 /// `GET /api/stats` from `peer`, optionally with an `X-Forwarded-For` header.
 async fn get_stats(app: &Router, peer: &str, forwarded_for: Option<&str>) -> StatusCode {
-    let mut builder = Request::builder().uri("/api/stats");
+    get(app, "/api/stats", peer, forwarded_for).await
+}
+
+async fn get(app: &Router, uri: &str, peer: &str, forwarded_for: Option<&str>) -> StatusCode {
+    let mut builder = Request::builder().uri(uri);
     if let Some(value) = forwarded_for {
         builder = builder.header("x-forwarded-for", value);
     }
@@ -223,4 +227,36 @@ async fn a_limited_request_gets_a_json_error_and_retry_headers() {
         json,
         serde_json::json!({ "error": "Too many requests, try again shortly" })
     );
+}
+
+#[tokio::test]
+async fn web_pages_are_limited_apart_from_the_api() {
+    let (app, _index) = router(1).await;
+    let peer = "[2001:db8::1]:5000";
+
+    assert_eq!(get(&app, "/?q=lemon", peer, None).await, OK);
+    assert_eq!(get(&app, "/browse", peer, None).await, OK);
+    assert_eq!(get(&app, "/?q=lemon", peer, None).await, LIMITED);
+    // Another address of the same IPv6 network is the same visitor.
+    assert_eq!(get(&app, "/", "[2001:db8::2]:5000", None).await, LIMITED);
+    assert_eq!(get(&app, "/", "[2001:db8:0:1::1]:5000", None).await, OK);
+
+    // Neither the API nor the health check is affected.
+    assert_eq!(get_stats(&app, peer, None).await, OK);
+    assert_eq!(get(&app, "/health", peer, None).await, OK);
+}
+
+#[tokio::test]
+async fn feed_validation_has_a_small_quota_of_its_own() {
+    let (app, _index) = router(1_000).await;
+    let peer = "203.0.113.7:5000";
+    // Refused before any connection is made, so nothing is fetched here.
+    let uri = "/validate?url=http://127.0.0.1/feed.xml";
+
+    for _ in 0..5 {
+        assert_eq!(get(&app, uri, peer, None).await, OK);
+    }
+    assert_eq!(get(&app, uri, peer, None).await, LIMITED);
+    assert_eq!(get(&app, uri, "203.0.113.8:5000", None).await, OK);
+    assert_eq!(get(&app, "/browse", peer, None).await, OK);
 }

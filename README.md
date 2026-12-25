@@ -184,7 +184,9 @@ The API is read-only JSON. Errors are `{"error": "message"}` with a 4xx/5xx
 status, including for query strings that do not parse (`page=abc`, or a
 parameter given twice: list filters are comma-separated). `/api/*` is
 rate-limited per client IP (see `API_RATE_LIMIT`); a limited request gets
-`429` with a `Retry-After` header (seconds).
+`429` with a `Retry-After` header (seconds). A search that cannot finish within
+5 seconds gets `503`. The website's pages have the same quota, counted apart
+from the API; `/validate` allows 5 feeds at once and then one every 5 seconds.
 
 ### Health & Status
 - `GET /health` - Health check
@@ -240,7 +242,7 @@ Environment variables (see `.env.example`):
 | `HOST` | Server host | `0.0.0.0` |
 | `PORT` | Server port | `3000` |
 | `EXTERNAL_URL` | External URL for CLI | `http://localhost:3000` |
-| `API_RATE_LIMIT` | API requests per second | `100` |
+| `API_RATE_LIMIT` | Requests per second per client, for the API and for the website | `100` |
 | `CRAWLER_INTERVAL` | Seconds between feed updates | `3600` |
 | `MAX_FEED_SIZE` | Maximum feed size in bytes | `5242880` (5MB) |
 | `MAX_RECIPE_SIZE` | Maximum recipe size in bytes | `1048576` (1MB) |

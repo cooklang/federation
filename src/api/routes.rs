@@ -10,9 +10,11 @@ use tower_http::{
 use {
     crate::api::rate_limit::{
         governor_burst, governor_period, rate_limit_error_response, ClientIpKeyExtractor,
+        ClientNetworkKeyExtractor, VALIDATE_BURST, VALIDATE_PERIOD,
     },
+    std::net::IpAddr,
     std::sync::Arc,
-    tower_governor::{governor::GovernorConfigBuilder, GovernorLayer},
+    tower_governor::{governor::GovernorConfigBuilder, key_extractor::KeyExtractor, GovernorLayer},
 };
 
 use crate::api::handlers::{self as api_handlers, AppState};
@@ -47,12 +49,33 @@ where
     });
 }
 
+/// Rate limit `routes` per client as told apart by `clients`: `burst` requests
+/// at once, then one more per `period`.
+#[cfg(not(test))]
+fn rate_limited<K>(routes: Router, clients: K, period: Duration, burst: u32) -> Router
+where
+    K: KeyExtractor<Key = IpAddr> + Send + Sync + 'static,
+{
+    let governor_conf = Arc::new(
+        GovernorConfigBuilder::default()
+            .key_extractor(clients)
+            .period(period)
+            .burst_size(burst)
+            .finish()
+            .expect("governor period and burst size are non-zero"),
+    );
+    spawn_idle_client_cleanup(Arc::downgrade(governor_conf.limiter()), |limiter| {
+        limiter.retain_recent();
+        limiter.len()
+    });
+    routes.layer(GovernorLayer::new(governor_conf).error_handler(rate_limit_error_response))
+}
+
 /// Create the router with all endpoints (API + Web UI)
 #[cfg_attr(test, allow(unused_variables))]
 pub fn create_router(state: AppState, settings: &Settings) -> Router {
     // Public API routes - read-only, no authentication required
-    #[cfg_attr(test, allow(unused_mut))]
-    let mut api_routes = Router::new()
+    let api_routes = Router::new()
         // Search
         .route("/search", get(api_handlers::search_recipes))
         .route("/facets", get(api_handlers::get_facets))
@@ -66,31 +89,6 @@ pub fn create_router(state: AppState, settings: &Settings) -> Router {
         .route("/stats", get(api_handlers::get_stats))
         .with_state(state.clone());
 
-    // Rate limit per client (see `api::rate_limit::client_ip` for how the client
-    // is identified behind a proxy): API_RATE_LIMIT requests per second
-    // sustained, bursts of twice that. Compiled out of the library's unit tests;
-    // `tests/rate_limit_test.rs` exercises it through this router.
-    #[cfg(not(test))]
-    {
-        let governor_conf = Arc::new(
-            GovernorConfigBuilder::default()
-                .key_extractor(ClientIpKeyExtractor)
-                .period(governor_period(settings.server.api_rate_limit))
-                .burst_size(governor_burst(settings.server.api_rate_limit))
-                .finish()
-                .expect("governor period and burst size are non-zero"),
-        );
-        spawn_idle_client_cleanup(Arc::downgrade(governor_conf.limiter()), |limiter| {
-            limiter.retain_recent();
-            limiter.len()
-        });
-        let governor_layer =
-            GovernorLayer::new(governor_conf).error_handler(rate_limit_error_response);
-        api_routes = api_routes.layer(governor_layer);
-    }
-
-    let api_routes = api_routes;
-
     // Web UI routes
     let web_routes = Router::new()
         .route("/", get(web_handlers::index))
@@ -100,10 +98,31 @@ pub fn create_router(state: AppState, settings: &Settings) -> Router {
         .route("/feeds", get(web_handlers::feeds_page))
         .route("/feeds/{id}/recipes", get(web_handlers::feed_recipes_page))
         .route("/about", get(web_handlers::about_page))
-        .route("/validate", get(web_handlers::validate_page))
         .route("/sitemap.xml", get(crate::web::seo::sitemap_xml))
         .route("/robots.txt", get(crate::web::seo::robots_txt))
         .with_state(state.clone());
+    let validate_routes = Router::new().route("/validate", get(web_handlers::validate_page));
+
+    // Rate limit per client (see `api::rate_limit::client_ip` for how the client
+    // is identified behind a proxy): API_RATE_LIMIT requests per second
+    // sustained, bursts of twice that, counted separately for the API and the
+    // web pages. Compiled out of the library's unit tests;
+    // `tests/rate_limit_test.rs` exercises it through this router.
+    #[cfg(not(test))]
+    let (api_routes, web_routes, validate_routes) = {
+        let period = governor_period(settings.server.api_rate_limit);
+        let burst = governor_burst(settings.server.api_rate_limit);
+        (
+            rate_limited(api_routes, ClientIpKeyExtractor, period, burst),
+            rate_limited(web_routes, ClientNetworkKeyExtractor, period, burst),
+            rate_limited(
+                validate_routes,
+                ClientNetworkKeyExtractor,
+                VALIDATE_PERIOD,
+                VALIDATE_BURST,
+            ),
+        )
+    };
 
     // Health check routes (no state needed for health, state needed for ready)
     let health_routes = Router::new()
@@ -117,6 +136,7 @@ pub fn create_router(state: AppState, settings: &Settings) -> Router {
     // Main router with middleware
     Router::new()
         .merge(web_routes)
+        .merge(validate_routes)
         .merge(health_routes)
         .merge(static_routes)
         .nest("/api", api_routes)

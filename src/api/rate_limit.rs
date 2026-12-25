@@ -5,7 +5,7 @@ use axum::extract::ConnectInfo;
 use axum::http::{header, HeaderMap, HeaderValue, Request, Response, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 use tower_governor::key_extractor::KeyExtractor;
 use tower_governor::GovernorError;
@@ -64,6 +64,35 @@ impl KeyExtractor for ClientIpKeyExtractor {
         Ok(client_ip(req.headers(), peer))
     }
 }
+
+/// Like [`ClientIpKeyExtractor`], but all of an IPv6 /64 is one client: that is
+/// what a single household or server is given, so one client can use any number
+/// of addresses in it.
+#[derive(Clone, Copy, Debug)]
+pub struct ClientNetworkKeyExtractor;
+
+impl KeyExtractor for ClientNetworkKeyExtractor {
+    type Key = IpAddr;
+
+    fn extract<T>(&self, req: &Request<T>) -> Result<Self::Key, GovernorError> {
+        ClientIpKeyExtractor.extract(req).map(network)
+    }
+}
+
+fn network(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            const FIRST_64_BITS: u128 = !(u64::MAX as u128);
+            IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & FIRST_64_BITS))
+        }
+    }
+}
+
+/// Feed validations allowed to one client: this many at once, then one more
+/// per [`VALIDATE_PERIOD`]. Each makes this server fetch a URL.
+pub const VALIDATE_BURST: u32 = 5;
+pub const VALIDATE_PERIOD: Duration = Duration::from_secs(5);
 
 /// Replenish interval for `requests_per_second` sustained requests per key.
 /// `GovernorConfigBuilder::per_second(n)` means one request every `n` seconds,
@@ -129,6 +158,13 @@ mod tests {
 
     fn ip(addr: &str) -> IpAddr {
         addr.parse().unwrap()
+    }
+
+    #[test]
+    fn an_ipv6_network_is_one_client_of_the_web_pages() {
+        assert_eq!(network(ip("2001:db8:1:2:3:4:5:6")), ip("2001:db8:1:2::"));
+        assert_eq!(network(ip("203.0.113.7")), ip("203.0.113.7"));
+        assert_eq!(network(ip("::ffff:203.0.113.7")), ip("203.0.113.7"));
     }
 
     #[test]

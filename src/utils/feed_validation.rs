@@ -4,9 +4,13 @@ use crate::error::{Error, Result};
 use crate::utils::validation::validate_url;
 use crate::utils::{run_blocking, safe_feed, safe_http};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 /// Largest feed read, the default of the crawler's `MAX_FEED_SIZE`.
 const MAX_FEED_BYTES: usize = 5_242_880;
+
+/// Feeds parsed at the same time: a parsed feed takes many times its size.
+static PARSES: Semaphore = Semaphore::const_new(2);
 
 /// Information about a validated feed
 #[derive(Debug, Clone)]
@@ -50,6 +54,10 @@ async fn fetch_feed_info(url: &str) -> Result<FeedInfo> {
     let content = safe_http::read_text(response, MAX_FEED_BYTES).await?;
 
     // Parse the feed
+    let _turn = PARSES
+        .acquire()
+        .await
+        .map_err(|e| Error::Internal(format!("Validation closed: {e}")))?;
     let feed = run_blocking(move || safe_feed::parse(&content)).await??;
 
     // Determine feed type

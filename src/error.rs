@@ -44,6 +44,10 @@ pub enum Error {
     #[error("Validation error: {0}")]
     Validation(String),
 
+    /// The service is at capacity; the same request can succeed later.
+    #[error("Unavailable: {0}")]
+    Unavailable(String),
+
     #[error("Internal error: {0}")]
     Internal(String),
 }
@@ -86,6 +90,7 @@ impl Error {
             Error::Config(msg) => format!("Configuration error: {msg}"),
             Error::NotFound(msg) => format!("Not found: {msg}"),
             Error::Validation(msg) => format!("Validation error: {msg}"),
+            Error::Unavailable(msg) => format!("Unavailable: {msg}"),
         }
     }
 }
@@ -99,6 +104,7 @@ impl IntoResponse for Error {
         let (status, error_message) = match &self {
             Error::NotFound(msg) => (StatusCode::NOT_FOUND, msg.clone()),
             Error::Validation(msg) => (StatusCode::BAD_REQUEST, msg.clone()),
+            Error::Unavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg.clone()),
             Error::Database(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Database error".to_string(),
