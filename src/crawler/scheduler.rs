@@ -1,4 +1,8 @@
-use crate::{crawler::Crawler, db, Result};
+use crate::utils::catch_panic;
+use crate::{
+    crawler::{CrawlResult, Crawler},
+    db, Error, Result,
+};
 use sqlx::SqlitePool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -80,7 +84,7 @@ impl Scheduler {
             let mut error_count = 0;
 
             for feed in feeds {
-                match self.crawler.crawl_feed(&self.pool, &feed.url).await {
+                match self.crawl_isolated(&feed).await {
                     Ok(result) => {
                         success_count += 1;
                         debug!(
@@ -120,6 +124,27 @@ impl Scheduler {
         );
 
         Ok(())
+    }
+
+    /// Crawl one feed. A panic counts as this feed's failure, so it cannot stop
+    /// the crawling of the others.
+    async fn crawl_isolated(&self, feed: &db::models::Feed) -> Result<CrawlResult> {
+        match catch_panic(self.crawler.crawl_feed(&self.pool, &feed.url)).await {
+            Ok(result) => result,
+            Err(panic) => {
+                error!("Crawling {} panicked: {}", feed.url, panic);
+                db::feeds::increment_error_count(&self.pool, feed.id).await?;
+                db::feeds::update_feed_status(
+                    &self.pool,
+                    feed.id,
+                    "error",
+                    feed.error_count + 1,
+                    Some("Internal error while processing the feed".to_string()),
+                )
+                .await?;
+                Err(Error::Internal("crawl panicked".to_string()))
+            }
+        }
     }
 
     /// Clean up unused tags

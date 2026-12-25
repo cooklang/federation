@@ -29,6 +29,7 @@ tower_governor = "0.8"
 
 # Feed parsing
 feed-rs = "3.0"
+quick-xml = { version = "0.42", features = ["encoding"] }  # Same version as feed-rs
 
 # HTTP client
 reqwest = { version = "0.13", features = ["json"] }

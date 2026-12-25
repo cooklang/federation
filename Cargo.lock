@@ -994,6 +994,7 @@ dependencies = [
  "futures",
  "isolang",
  "mockito",
+ "quick-xml",
  "regex",
  "reqwest",
  "serde",

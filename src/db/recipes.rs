@@ -74,25 +74,7 @@ fn normalize_cooklang_content(content: &str) -> String {
         })
         .collect();
 
-    let mut result = lines.join("\n");
-
-    // Remove block comments [- ... -]
-    while let Some(start) = result.find("[-") {
-        if let Some(end_pos) = result[start..].find("-]") {
-            let end = start + end_pos + 2; // +2 for the "-]" itself
-                                           // Also remove trailing newline if the block comment is on its own line
-            let actual_end = if result.len() > end && result.chars().nth(end) == Some('\n') {
-                end + 1
-            } else {
-                end
-            };
-            result.replace_range(start..actual_end, "");
-            // If there's a newline before the comment and we're at the start, trim it
-            result = result.trim().to_string();
-        } else {
-            break;
-        }
-    }
+    let mut result = strip_block_comments(&lines.join("\n"));
 
     // Collapse multiple newlines into one
     while result.contains("\n\n\n") {
@@ -100,6 +82,37 @@ fn normalize_cooklang_content(content: &str) -> String {
     }
 
     result.trim().to_string()
+}
+
+/// Remove `[- ... -]` comments, each with the newline right after it.
+///
+/// Copies forward in a single pass: a file can hold hundreds of thousands of
+/// comments, and editing the text in place would cost a pass for each.
+fn strip_block_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        // Taking a comment out can join `[` and `-` into the start of another.
+        let joined = out.ends_with('[') && rest.starts_with('-');
+        let start = if joined { Some(0) } else { rest.find("[-") };
+        let Some(start) = start else { break };
+
+        // The comment's own `-` can also be the one that ends it: `[-]`.
+        let dash = if joined { 0 } else { start + 1 };
+        let Some(length) = rest[dash..].find("-]") else {
+            break;
+        };
+
+        if joined {
+            out.pop();
+        } else {
+            out.push_str(&rest[..start]);
+        }
+        rest = &rest[dash + length + 2..];
+        rest = rest.strip_prefix('\n').unwrap_or(rest);
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Check if a recipe with the same content hash already exists
@@ -577,6 +590,58 @@ pub async fn list_difficulties(pool: &DbPool) -> Result<Vec<(String, i64)>> {
 mod tests {
     use super::*;
     use crate::db::{feeds, init_pool, run_migrations};
+
+    /// How comments used to be removed, one pass over the text for each. Stored
+    /// hashes were made with it; it panicked on some non-ASCII text.
+    fn strip_block_comments_one_by_one(text: &str) -> String {
+        let mut result = text.to_string();
+        while let Some(start) = result.find("[-") {
+            let Some(length) = result[start..].find("-]") else {
+                break;
+            };
+            let end = start + length + 2;
+            let newline = usize::from(result[end..].starts_with('\n'));
+            result.replace_range(start..end + newline, "");
+            result = result.trim().to_string();
+        }
+        result
+    }
+
+    #[test]
+    fn comments_are_removed_as_they_always_were() {
+        // Every text of up to 8 of these characters.
+        const ALPHABET: [char; 5] = ['[', '-', ']', '\n', 'a'];
+        for length in 0..=8u32 {
+            for mut n in 0..5usize.pow(length) {
+                let mut text = String::new();
+                for _ in 0..length {
+                    text.push(ALPHABET[n % 5]);
+                    n /= 5;
+                }
+                assert_eq!(
+                    strip_block_comments(&text).trim(),
+                    strip_block_comments_one_by_one(&text).trim(),
+                    "{text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn comments_next_to_multi_byte_characters_are_removed() {
+        assert_eq!(normalize_cooklang_content("[-é-]é\nfoo"), "é\nfoo");
+        assert_eq!(normalize_cooklang_content("é[-a-]é\nfoo"), "éé\nfoo");
+        assert_eq!(normalize_cooklang_content("é[-]ü\nfoo"), "éü\nfoo");
+        assert_eq!(normalize_cooklang_content("Öl\n[- 油 -]\nfoo"), "Öl\nfoo");
+    }
+
+    /// Hundreds of thousands of comments: this only finishes in reasonable time
+    /// if a comment does not cost a pass over the whole text.
+    #[test]
+    fn removing_comments_is_linear() {
+        let content = format!("Stir{}.", "[-]".repeat(1_700_000));
+        assert_eq!(normalize_cooklang_content(&content), "Stir.");
+    }
     use sqlx::SqlitePool;
 
     #[tokio::test]

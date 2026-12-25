@@ -1,6 +1,6 @@
 use crate::error::{Error, Result};
+use crate::utils::safe_feed;
 use chrono::{DateTime, Utc};
-use feed_rs::parser;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -38,8 +38,7 @@ pub struct RecipeMetadata {
 
 /// Parse an RSS or Atom feed
 pub fn parse_feed(content: &str) -> Result<ParsedFeed> {
-    let feed = parser::parse(content.as_bytes())
-        .map_err(|e| Error::FeedParse(format!("Failed to parse feed: {e}")))?;
+    let feed = safe_feed::parse(content)?;
 
     debug!(
         "Parsed feed: {}",

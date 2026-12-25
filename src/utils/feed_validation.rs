@@ -1,9 +1,12 @@
 // Feed validation utilities
 
 use crate::error::{Error, Result};
-use crate::utils::safe_http;
 use crate::utils::validation::validate_url;
+use crate::utils::{run_blocking, safe_feed, safe_http};
 use std::time::Duration;
+
+/// Largest feed read, the default of the crawler's `MAX_FEED_SIZE`.
+const MAX_FEED_BYTES: usize = 5_242_880;
 
 /// Information about a validated feed
 #[derive(Debug, Clone)]
@@ -27,7 +30,7 @@ async fn fetch_feed_info(url: &str) -> Result<FeedInfo> {
     // Fetch the feed
     let client = safe_http::client_builder()
         .user_agent("Cooklang-Federation-Validator/1.0")
-        .timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(15))
         .build()
         .map_err(Error::Http)?;
 
@@ -44,11 +47,10 @@ async fn fetch_feed_info(url: &str) -> Result<FeedInfo> {
         )));
     }
 
-    let content = response.text().await.map_err(Error::Http)?;
+    let content = safe_http::read_text(response, MAX_FEED_BYTES).await?;
 
     // Parse the feed
-    let feed = feed_rs::parser::parse(content.as_bytes())
-        .map_err(|e| Error::FeedParse(format!("Failed to parse feed: {e}")))?;
+    let feed = run_blocking(move || safe_feed::parse(&content)).await??;
 
     // Determine feed type
     let feed_type = match feed.feed_type {

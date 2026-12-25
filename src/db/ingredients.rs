@@ -10,75 +10,11 @@ pub fn normalize_ingredient(name: &str) -> String {
     normalized
 }
 
-/// Get or create an ingredient by name
-pub async fn get_or_create_ingredient(pool: &DbPool, name: &str) -> Result<Ingredient> {
-    let normalized = normalize_ingredient(name);
+/// Most ingredients stored for one recipe.
+pub const MAX_INGREDIENTS_PER_RECIPE: usize = 500;
 
-    // Try to find existing ingredient
-    let existing = sqlx::query_as::<_, Ingredient>("SELECT * FROM ingredients WHERE name = ?")
-        .bind(&normalized)
-        .fetch_optional(pool)
-        .await?;
-
-    if let Some(ingredient) = existing {
-        Ok(ingredient)
-    } else {
-        // Create new ingredient
-        let ingredient = sqlx::query_as::<_, Ingredient>(
-            "INSERT INTO ingredients (name) VALUES (?) RETURNING *",
-        )
-        .bind(&normalized)
-        .fetch_one(pool)
-        .await?;
-
-        Ok(ingredient)
-    }
-}
-
-/// Add ingredient to recipe
-pub async fn add_recipe_ingredient(
-    pool: &DbPool,
-    recipe_id: i64,
-    ingredient_id: i64,
-    quantity: Option<f64>,
-    unit: Option<String>,
-) -> Result<()> {
-    sqlx::query(
-        r#"
-        INSERT OR REPLACE INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit)
-        VALUES (?, ?, ?, ?)
-        "#,
-    )
-    .bind(recipe_id)
-    .bind(ingredient_id)
-    .bind(quantity)
-    .bind(unit)
-    .execute(pool)
-    .await?;
-
-    Ok(())
-}
-
-/// Add multiple ingredients to recipe
-pub async fn add_recipe_ingredients(
-    pool: &DbPool,
-    recipe_id: i64,
-    ingredients: &[IngredientWithQuantity],
-) -> Result<()> {
-    for ing in ingredients {
-        let ingredient = get_or_create_ingredient(pool, &ing.name).await?;
-        add_recipe_ingredient(
-            pool,
-            recipe_id,
-            ingredient.id,
-            ing.quantity,
-            ing.unit.clone(),
-        )
-        .await?;
-    }
-
-    Ok(())
-}
+/// Longest ingredient name stored, in characters.
+pub const MAX_INGREDIENT_CHARS: usize = 200;
 
 /// Get ingredients for a recipe
 pub async fn get_recipe_ingredients(
@@ -116,16 +52,6 @@ pub async fn count_ingredients(pool: &DbPool) -> Result<i64> {
     Ok(count.0)
 }
 
-/// Remove all ingredients from a recipe
-pub async fn clear_recipe_ingredients(pool: &DbPool, recipe_id: i64) -> Result<()> {
-    sqlx::query("DELETE FROM recipe_ingredients WHERE recipe_id = ?")
-        .bind(recipe_id)
-        .execute(pool)
-        .await?;
-
-    Ok(())
-}
-
 /// Get all ingredients with usage count
 pub async fn get_ingredients_with_count(pool: &DbPool) -> Result<Vec<(String, i64)>> {
     let ingredients: Vec<(String, i64)> = sqlx::query_as(
@@ -144,28 +70,50 @@ pub async fn get_ingredients_with_count(pool: &DbPool) -> Result<Vec<(String, i6
     Ok(ingredients)
 }
 
-/// Set recipe ingredients (replaces existing ingredients)
+/// Set recipe ingredients (replaces existing ingredients). The recipe page reads
+/// its list from the `.cook` text; these rows are for the ingredient filters.
+/// Leaves out names longer than [`MAX_INGREDIENT_CHARS`] and anything past the
+/// first [`MAX_INGREDIENTS_PER_RECIPE`], because publishers write both.
 pub async fn set_recipe_ingredients(
     pool: &DbPool,
     recipe_id: i64,
     ingredients: &[crate::db::models::RecipeIngredient],
 ) -> Result<()> {
-    // Clear existing ingredients
-    clear_recipe_ingredients(pool, recipe_id).await?;
+    // In one transaction, so `delete_unused_ingredients` never sees a new name
+    // before the recipe is linked to it.
+    let mut tx = pool.begin().await?;
 
-    // Add new ingredients
-    for ing in ingredients {
-        // Get or create ingredient
-        let ingredient = get_or_create_ingredient(pool, &ing.name).await?;
-        add_recipe_ingredient(
-            pool,
-            recipe_id,
-            ingredient.id,
-            ing.quantity,
-            ing.unit.clone(),
+    sqlx::query("DELETE FROM recipe_ingredients WHERE recipe_id = ?")
+        .bind(recipe_id)
+        .execute(&mut *tx)
+        .await?;
+
+    for ingredient in ingredients
+        .iter()
+        .filter(|ingredient| ingredient.name.chars().count() <= MAX_INGREDIENT_CHARS)
+        .take(MAX_INGREDIENTS_PER_RECIPE)
+    {
+        let name = normalize_ingredient(&ingredient.name);
+        // Recipes are stored concurrently, so another may add the name first.
+        sqlx::query("INSERT OR IGNORE INTO ingredients (name) VALUES (?)")
+            .bind(&name)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            r#"
+            INSERT OR REPLACE INTO recipe_ingredients (recipe_id, ingredient_id, quantity, unit)
+            SELECT ?, id, ?, ? FROM ingredients WHERE name = ?
+            "#,
         )
+        .bind(recipe_id)
+        .bind(ingredient.quantity)
+        .bind(&ingredient.unit)
+        .bind(&name)
+        .execute(&mut *tx)
         .await?;
     }
+
+    tx.commit().await?;
 
     Ok(())
 }
@@ -203,7 +151,7 @@ pub async fn delete_unused_ingredients(pool: &DbPool) -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::models::{NewFeed, NewRecipe};
+    use crate::db::models::{NewFeed, NewRecipe, RecipeIngredient};
     use crate::db::{feeds, init_pool, recipes, run_migrations};
     use chrono::Utc;
 
@@ -252,19 +200,19 @@ mod tests {
 
         // Add ingredients
         let ingredients = vec![
-            IngredientWithQuantity {
+            RecipeIngredient {
                 name: "Flour".to_string(),
                 quantity: Some(300.0),
                 unit: Some("g".to_string()),
             },
-            IngredientWithQuantity {
+            RecipeIngredient {
                 name: "Butter".to_string(),
                 quantity: Some(200.0),
                 unit: Some("g".to_string()),
             },
         ];
 
-        add_recipe_ingredients(&pool, recipe.id, &ingredients)
+        set_recipe_ingredients(&pool, recipe.id, &ingredients)
             .await
             .unwrap();
 
@@ -275,5 +223,21 @@ mod tests {
         // Ingredients should be normalized
         assert!(retrieved.iter().any(|i| i.name == "flour"));
         assert!(retrieved.iter().any(|i| i.name == "butter"));
+
+        // Only so many are stored, and none with an endless name.
+        let mut many: Vec<_> = (0..MAX_INGREDIENTS_PER_RECIPE + 10)
+            .map(|n| RecipeIngredient {
+                name: format!("spice {n}"),
+                quantity: None,
+                unit: None,
+            })
+            .collect();
+        many[0].name = "x".repeat(MAX_INGREDIENT_CHARS + 1);
+        set_recipe_ingredients(&pool, recipe.id, &many)
+            .await
+            .unwrap();
+        let stored = get_recipe_ingredients(&pool, recipe.id).await.unwrap();
+        assert_eq!(stored.len(), MAX_INGREDIENTS_PER_RECIPE);
+        assert!(stored.iter().all(|i| i.name.starts_with("spice")));
     }
 }

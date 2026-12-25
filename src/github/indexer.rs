@@ -1,6 +1,6 @@
 use crate::github::{client::GitHubClient, config::GitHubConfig};
 use crate::indexer::recipe_facts::RecipeFacts;
-use crate::utils::resolve_image_url;
+use crate::utils::{resolve_image_url, run_blocking};
 use crate::{
     db::{
         self,
@@ -318,9 +318,16 @@ impl GitHubIndexer {
         let content = self.client.download_raw_content(&raw_url).await?;
 
         // Parse Cooklang content to extract metadata
-        let parsed = crate::indexer::parse_cooklang_full(&content);
-
-        let title = recipe_title(parsed.as_ref().ok(), file_path);
+        let path = file_path.to_string();
+        let (content, parsed, title, content_hash) = run_blocking(move || {
+            let parsed = crate::indexer::parse_cooklang_full(&content);
+            let title = recipe_title(parsed.as_ref().ok(), &path);
+            // Content hash identifies the same recipe wherever it lives: a
+            // second path in this repository, a fork, or a mirror feed.
+            let content_hash = db::recipes::calculate_content_hash(&title, Some(&content));
+            (content, parsed, title, content_hash)
+        })
+        .await?;
 
         // The file is the only source of a GitHub recipe's servings, total
         // time and difficulty: a key removed from a file that parses clears the
@@ -365,10 +372,6 @@ impl GitHubIndexer {
             "https://github.com/{}/{}/blob/{}/{}",
             github_feed.owner, github_feed.repo_name, github_feed.default_branch, file_path
         );
-
-        // Content hash identifies the same recipe wherever it lives: a second
-        // path in this repository, a fork, or a mirror feed.
-        let content_hash = db::recipes::calculate_content_hash(&title, Some(&content));
 
         // Create or update recipe
         let recipe_id = if let Some(existing) =

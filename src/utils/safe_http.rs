@@ -15,10 +15,10 @@
 //! IP-literal hosts are never passed to a resolver, so the first URL of a
 //! request must still be checked by the caller with [`validate_url`].
 
-use crate::error::Error;
+use crate::error::{Error, Result};
 use crate::utils::validation::{is_public_ip, validate_url};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::{redirect, ClientBuilder};
+use reqwest::{redirect, ClientBuilder, Response};
 use std::error::Error as StdError;
 use std::fmt;
 use std::net::SocketAddr;
@@ -110,6 +110,31 @@ pub fn into_error(error: reqwest::Error) -> Error {
         Some(reason) => Error::Validation(reason),
         None => Error::Http(error),
     }
+}
+
+/// Read a UTF-8 body chunk by chunk and give up as soon as it passes the limit.
+///
+/// A chunked response announces no length, so the limit has to hold while the
+/// body arrives: a server may send for as long as the timeout allows.
+pub async fn read_text(mut response: Response, max_size: usize) -> Result<String> {
+    let url = response.url().clone();
+    let mut bytes = Vec::new();
+
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| e.with_url(url.clone()))?
+    {
+        if chunk.len() > max_size - bytes.len() {
+            return Err(Error::Validation(format!(
+                "Feed size exceeds maximum {max_size}"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+
+    String::from_utf8(bytes)
+        .map_err(|e| Error::FeedParse(format!("Invalid UTF-8 in response: {e}")))
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@ use crate::indexer::extras::reindex_recipes;
 use crate::indexer::recipe_facts::{allowed_difficulty, RecipeFacts};
 use crate::indexer::search::SearchIndex;
 use crate::indexer::{parse_cooklang_full, ParsedRecipeData};
-use crate::utils::validation;
+use crate::utils::{run_blocking, validation};
 use fetcher::{http_date, FetchOutcome, Fetcher, RateLimiter};
 use parser::{parse_feed, ParsedEntry};
 use std::collections::HashMap;
@@ -141,7 +141,11 @@ impl Crawler {
         };
 
         // Parse feed
-        let parsed_feed = match parse_feed(&fetch_result.content) {
+        let content = fetch_result.content;
+        let parsed_feed = match run_blocking(move || parse_feed(&content))
+            .await
+            .and_then(|parsed| parsed)
+        {
             Ok(parsed) => parsed,
             Err(e) => {
                 error!("Failed to parse feed {}: {}", feed_url, e);
@@ -456,14 +460,18 @@ async fn store_entry(
         .and_then(|s| chrono::DateTime::parse_from_rfc2822(s).ok())
         .map(|dt| dt.with_timezone(&chrono::Utc));
 
-    // Calculate content hash for deduplication
-    let content_hash = content
-        .as_ref()
-        .map(|c| db::recipes::calculate_content_hash(&entry.title, Some(c)));
-
-    // Parse the Cooklang content once: it feeds both the image fallback and
-    // locale resolution, on the create and the update path alike.
-    let parsed_content = content.as_ref().and_then(|c| parse_cooklang_full(c).ok());
+    // Calculate the content hash for deduplication, and parse the Cooklang
+    // content once: it feeds both the image fallback and locale resolution, on
+    // the create and the update path alike.
+    let title = entry.title.clone();
+    let (content, content_hash, parsed_content) = run_blocking(move || {
+        let hash = content
+            .as_ref()
+            .map(|c| db::recipes::calculate_content_hash(&title, Some(c)));
+        let parsed = content.as_ref().and_then(|c| parse_cooklang_full(c).ok());
+        (content, hash, parsed)
+    })
+    .await?;
 
     let locale = parsed_content
         .as_ref()

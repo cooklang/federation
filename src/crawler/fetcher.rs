@@ -1,6 +1,6 @@
 use crate::error::{Error, Result};
 use crate::utils::safe_http;
-use reqwest::{header, Client, Response, StatusCode};
+use reqwest::{header, Client, StatusCode};
 use std::time::Duration;
 use tokio::time::sleep;
 use tracing::{debug, warn};
@@ -189,7 +189,7 @@ impl Fetcher {
         }
 
         // Read response body with size limit
-        let content = self.read_with_limit(response, max_size).await?;
+        let content = safe_http::read_text(response, max_size).await?;
 
         Ok(FetchOutcome::Fetched(FetchResult {
             content,
@@ -197,34 +197,6 @@ impl Fetcher {
             last_modified: new_last_modified,
             content_type,
         }))
-    }
-
-    /// Read the body chunk by chunk and give up as soon as it passes the limit.
-    ///
-    /// A chunked response announces no length, so the limit has to hold while
-    /// the body arrives: a server may send for as long as the timeout allows.
-    async fn read_with_limit(&self, mut response: Response, max_size: usize) -> Result<String> {
-        let url = response.url().clone();
-        let mut bytes = Vec::new();
-
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| e.with_url(url.clone()))?
-        {
-            if chunk.len() > max_size - bytes.len() {
-                return Err(Error::Validation(format!(
-                    "Feed size exceeds maximum {}",
-                    max_size
-                )));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-
-        let content = String::from_utf8(bytes)
-            .map_err(|e| Error::FeedParse(format!("Invalid UTF-8 in response: {e}")))?;
-
-        Ok(content)
     }
 
     fn is_retryable(error: &Error) -> bool {

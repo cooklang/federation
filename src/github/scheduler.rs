@@ -1,4 +1,6 @@
 use crate::github::GitHubIndexer;
+use crate::utils::catch_panic;
+use crate::Error;
 use std::time::Duration;
 use tokio::time::interval;
 use tracing::{error, info};
@@ -50,7 +52,14 @@ impl GitHubScheduler {
                 for repo in repos {
                     info!("Syncing repository: {}/{}", repo.owner, repo.repo_name);
 
-                    match self.indexer.index_repository(repo.id).await {
+                    // A panic counts as this repository's failure, so it cannot
+                    // stop the syncing of the others.
+                    let synced = catch_panic(self.indexer.index_repository(repo.id))
+                        .await
+                        .unwrap_or_else(|panic| {
+                            Err(Error::Internal(format!("sync panicked: {panic}")))
+                        });
+                    match synced {
                         Ok(recipe_count) => {
                             if recipe_count > 0 {
                                 info!(
