@@ -3,280 +3,281 @@
 
 use super::handlers::{IngredientData, RecipeData};
 use crate::indexer::cooklang_parser::{RecipeSection, StepItem};
+use crate::utils::limits;
 use serde_json::{json, Value};
 
-/// Extract first number from a string like "30 minutes" -> 30
-fn extract_number(s: &str) -> Option<i32> {
-    // Find the first sequence of digits
-    let mut num_str = String::new();
-    for c in s.chars() {
-        if c.is_numeric() {
-            num_str.push(c);
-        } else if !num_str.is_empty() {
-            // We've found a complete number, stop here
-            break;
-        }
-    }
-    num_str.parse::<i32>().ok()
-}
+/// Minutes in a time as recipes write it: `30`, `45 min`, `1h30m`,
+/// `1 hr and 30 min`, `2.25 hours`. A range counts as its start. `None` when
+/// any part is not understood, rather than a wrong time.
+fn parse_minutes(text: &str) -> Option<u32> {
+    let text = text.to_lowercase().replace(['–', '—'], "-");
+    let mut rest = text.trim();
+    let mut total = 0.0;
+    let mut found = false;
 
-/// Convert time string to ISO 8601 duration format
-/// "30 minutes" -> "PT30M", "1 hour" -> "PT1H"
-fn format_iso_duration(time_str: &str) -> Option<String> {
-    let lower = time_str.to_lowercase();
-
-    // Check for hours
-    if lower.contains("hour") {
-        if let Some(hours) = extract_number(&lower) {
-            // Check if also contains minutes
-            if lower.contains("min") {
-                // Split and get minutes part
-                if let Some(min_part) = lower.split("hour").nth(1) {
-                    if let Some(minutes) = extract_number(min_part) {
-                        return Some(format!("PT{hours}H{minutes}M"));
-                    }
-                }
+    while !rest.is_empty() {
+        let number_len = rest
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(rest.len());
+        if number_len == 0 {
+            // Only words that join the parts
+            let word_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            if !matches!(&rest[..word_len], "and" | "&" | "+" | "," | "about" | "~") {
+                return None;
             }
-            return Some(format!("PT{hours}H"));
+            rest = rest[word_len..].trim_start();
+            continue;
         }
-    }
 
-    // Check for minutes
-    if lower.contains("min") {
-        if let Some(minutes) = extract_number(&lower) {
-            return Some(format!("PT{minutes}M"));
+        let number: f64 = rest[..number_len].parse().ok()?;
+        rest = rest[number_len..].trim_start();
+        // The end of a range
+        if let Some(end) = rest.strip_prefix('-') {
+            let end = end.trim_start();
+            let end_len = end
+                .find(|c: char| !c.is_ascii_digit() && c != '.')
+                .unwrap_or(end.len());
+            end[..end_len].parse::<f64>().ok()?;
+            rest = end[end_len..].trim_start();
         }
+
+        let unit_len = rest
+            .find(|c: char| !c.is_alphabetic())
+            .unwrap_or(rest.len());
+        let minutes_per_unit = match &rest[..unit_len] {
+            "s" | "sec" | "secs" | "second" | "seconds" => 1.0 / 60.0,
+            "m" | "min" | "mins" | "minute" | "minutes" => 1.0,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 60.0,
+            "d" | "day" | "days" => 24.0 * 60.0,
+            // A number alone is in minutes
+            "" if rest.is_empty() && !found => 1.0,
+            _ => return None,
+        };
+        total += number * minutes_per_unit;
+        found = true;
+        rest = rest[unit_len..].trim_start_matches(['.', ',']).trim_start();
     }
 
-    // Fallback: assume minutes if just a number
-    if let Some(minutes) = extract_number(&lower) {
-        return Some(format!("PT{minutes}M"));
-    }
-
-    None
+    // The bound keeps the cast exact; no recipe takes a year.
+    (found && total < 525_600.0).then(|| total.round() as u32)
 }
 
-/// Convert RecipeData to Schema.org Recipe JSON-LD
-pub fn recipe_to_schema_json(recipe: &RecipeData) -> Value {
+/// A time as an ISO 8601 duration: `1 hour 30 minutes` is `PT1H30M`. `None` for
+/// no time at all and for what [`parse_minutes`] does not understand.
+fn format_iso_duration(text: &str) -> Option<String> {
+    let minutes = parse_minutes(text).filter(|&minutes| minutes > 0)?;
+    Some(match (minutes / 60, minutes % 60) {
+        (0, minutes) => format!("PT{minutes}M"),
+        (hours, 0) => format!("PT{hours}H"),
+        (hours, minutes) => format!("PT{hours}H{minutes}M"),
+    })
+}
+
+/// `recipeYield`: the bare number of servings, which is what search engines
+/// ask for, or the text as written for any other yield (`12 rolls`, `2-4`).
+fn recipe_yield(servings: &str) -> Option<String> {
+    let servings = servings.trim();
+    let digits = servings
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(servings.len());
+    let (number, unit) = servings.split_at(digits);
+    let counts_servings = matches!(
+        unit.trim().to_lowercase().as_str(),
+        "" | "serving" | "servings" | "serving(s)" | "portion" | "portions" | "person" | "people"
+    );
+    if !number.is_empty() && counts_servings {
+        return number
+            .parse::<u32>()
+            .ok()
+            .filter(|&count| count > 0)
+            .map(|count| count.to_string());
+    }
+    (!servings.is_empty()).then(|| servings.to_string())
+}
+
+/// `url` with everything encoded that a URL may not contain. Stored URLs of
+/// GitHub files have the spaces of the file name. `None` if it is no web URL.
+fn encoded_url(url: &str) -> Option<String> {
+    let url = url::Url::parse(limits::web_url(url)?).ok()?;
+    Some(url.to_string())
+}
+
+/// Convert RecipeData to Schema.org Recipe JSON-LD. `page_url` is the canonical
+/// address of the recipe's page.
+///
+/// Only what the recipe says goes in: search engines want the image to show the
+/// dish, so a recipe without one has no `image`.
+pub fn recipe_to_schema_json(recipe: &RecipeData, page_url: &str) -> Value {
+    let metadata = recipe.metadata.as_ref();
+    // The metadata's value, or else the stored one unless that is empty
+    let prefer = |declared: Option<&String>, stored: &String| {
+        declared
+            .or(Some(stored))
+            .filter(|text| !text.trim().is_empty())
+            .cloned()
+    };
+
     let mut schema = json!({
         "@context": "https://schema.org",
-        "@type": "Recipe"
+        "@type": "Recipe",
+        "url": page_url
     });
+    let mut set = |property: &str, value: Option<Value>| {
+        if let Some(value) = value {
+            schema[property] = value;
+        }
+    };
 
-    // Name: prefer metadata title, fallback to recipe title
-    let name = recipe
-        .metadata
-        .as_ref()
-        .and_then(|m| m.title.as_ref())
-        .unwrap_or(&recipe.title);
-    schema["name"] = json!(name);
-
-    // Description: prefer metadata description, fallback to summary
-    let description = recipe
-        .metadata
-        .as_ref()
-        .and_then(|m| m.description.as_ref())
-        .or(if recipe.summary.is_empty() {
-            None
-        } else {
-            Some(&recipe.summary)
-        });
-    if let Some(desc) = description {
-        schema["description"] = json!(desc);
-    }
-
-    // Image
-    if !recipe.image_url.is_empty() {
-        schema["image"] = json!(recipe.image_url);
-    }
-
-    // Author: prefer metadata author, fallback to feed author
-    let author = recipe.metadata.as_ref().and_then(|m| m.author.as_ref()).or(
-        if recipe.feed.author.is_empty() {
-            None
-        } else {
-            Some(&recipe.feed.author)
-        },
+    set(
+        "name",
+        prefer(metadata.and_then(|m| m.title.as_ref()), &recipe.title).map(Value::from),
     );
-    if let Some(author_name) = author {
-        schema["author"] = json!({
-            "@type": "Person",
-            "name": author_name
+    set(
+        "description",
+        prefer(
+            metadata.and_then(|m| m.description.as_ref()),
+            &recipe.summary,
+        )
+        .map(Value::from),
+    );
+    set("image", encoded_url(&recipe.image_url).map(Value::from));
+    set(
+        "author",
+        prefer(
+            metadata.and_then(|m| m.author.as_ref()),
+            &recipe.feed.author,
+        )
+        .map(|name| json!({ "@type": "Person", "name": name })),
+    );
+    // The file this page is made from
+    set(
+        "isBasedOn",
+        encoded_url(&recipe.source_url).map(Value::from),
+    );
+    set(
+        "inLanguage",
+        (!recipe.locale.is_empty()).then(|| json!(recipe.locale)),
+    );
+
+    let tags = metadata
+        .map(|m| &m.tags)
+        .filter(|tags| !tags.is_empty())
+        .unwrap_or(&recipe.tags);
+    set(
+        "keywords",
+        (!tags.is_empty()).then(|| json!(tags.join(", "))),
+    );
+
+    let servings = prefer(metadata.and_then(|m| m.servings.as_ref()), &recipe.servings)
+        .and_then(|servings| recipe_yield(&servings));
+    // Nutrition values are per serving, so they need the number of servings.
+    let nutrition = metadata
+        .map(|m| &m.nutrition)
+        .filter(|values| !values.is_empty() && servings.is_some())
+        .map(|values| {
+            let mut nutrition = json!({ "@type": "NutritionInformation" });
+            for (property, amount) in values {
+                nutrition[property] = json!(amount);
+            }
+            nutrition
         });
-    }
+    set("recipeYield", servings.map(Value::from));
+    set("nutrition", nutrition);
 
-    // URL (source)
-    if !recipe.source_url.is_empty() {
-        schema["url"] = json!(recipe.source_url);
-    }
+    let duration = |time: Option<&String>| format_iso_duration(time?);
+    set(
+        "prepTime",
+        duration(metadata.and_then(|m| m.prep_time.as_ref())).map(Value::from),
+    );
+    set(
+        "cookTime",
+        duration(metadata.and_then(|m| m.cook_time.as_ref())).map(Value::from),
+    );
+    set(
+        "totalTime",
+        duration(metadata.and_then(|m| m.time.as_ref()))
+            .or_else(|| format_iso_duration(&recipe.total_time_minutes))
+            .map(Value::from),
+    );
+    set(
+        "recipeCategory",
+        metadata.and_then(|m| m.course.as_ref()).map(|c| json!(c)),
+    );
+    set(
+        "recipeCuisine",
+        metadata.and_then(|m| m.cuisine.as_ref()).map(|c| json!(c)),
+    );
 
-    // Language
-    if !recipe.locale.is_empty() {
-        schema["inLanguage"] = json!(recipe.locale);
-    }
-
-    // Keywords from tags
-    if let Some(metadata) = &recipe.metadata {
-        if !metadata.tags.is_empty() {
-            schema["keywords"] = json!(metadata.tags.join(", "));
-        }
-    } else if !recipe.tags.is_empty() {
-        schema["keywords"] = json!(recipe.tags.join(", "));
-    }
-
-    // Servings
-    let servings = recipe
-        .metadata
-        .as_ref()
-        .and_then(|m| m.servings.as_ref())
-        .or(if recipe.servings.is_empty() {
-            None
-        } else {
-            Some(&recipe.servings)
-        });
-    if let Some(s) = servings {
-        // Only add " servings" if not already present
-        let yield_text = if s.to_lowercase().contains("serving") {
-            s.to_string()
-        } else {
-            format!("{} servings", s)
-        };
-        schema["recipeYield"] = json!(yield_text);
-    }
-
-    // Time fields
-    add_time_fields(&mut schema, recipe);
-
-    // Recipe category (course)
-    if let Some(metadata) = &recipe.metadata {
-        if let Some(course) = &metadata.course {
-            schema["recipeCategory"] = json!(course);
-        }
-        if let Some(cuisine) = &metadata.cuisine {
-            schema["recipeCuisine"] = json!(cuisine);
-        }
-    }
-
-    // Ingredients
     let ingredients = create_ingredients_list(&recipe.ingredients);
-    if !ingredients.is_empty() {
-        schema["recipeIngredient"] = json!(ingredients);
-    }
-
-    // Instructions
-    if let Some(sections) = &recipe.parsed_sections {
-        let instructions = create_instructions_list(sections);
-        if !instructions.is_empty() {
-            schema["recipeInstructions"] = json!(instructions);
-        }
-    }
+    set(
+        "recipeIngredient",
+        (!ingredients.is_empty()).then(|| json!(ingredients)),
+    );
+    let instructions = recipe
+        .parsed_sections
+        .as_ref()
+        .map(|sections| create_instructions_list(sections, page_url))
+        .unwrap_or_default();
+    set(
+        "recipeInstructions",
+        (!instructions.is_empty()).then(|| json!(instructions)),
+    );
 
     schema
-}
-
-fn add_time_fields(schema: &mut Value, recipe: &RecipeData) {
-    if let Some(metadata) = &recipe.metadata {
-        // Prep time
-        if let Some(prep) = &metadata.prep_time {
-            if let Some(duration) = format_iso_duration(prep) {
-                schema["prepTime"] = json!(duration);
-            }
-        }
-
-        // Cook time
-        if let Some(cook) = &metadata.cook_time {
-            if let Some(duration) = format_iso_duration(cook) {
-                schema["cookTime"] = json!(duration);
-            }
-        }
-
-        // Total time from metadata
-        if let Some(time) = &metadata.time {
-            if let Some(duration) = format_iso_duration(time) {
-                schema["totalTime"] = json!(duration);
-            }
-        }
-    }
-
-    // Fallback to database total_time_minutes
-    if schema.get("totalTime").is_none() && !recipe.total_time_minutes.is_empty() {
-        if let Ok(minutes) = recipe.total_time_minutes.parse::<i32>() {
-            schema["totalTime"] = json!(format!("PT{}M", minutes));
-        }
-    }
 }
 
 fn create_ingredients_list(ingredients: &[IngredientData]) -> Vec<String> {
     ingredients
         .iter()
         .map(|i| {
-            let mut text = String::new();
-            if !i.quantity.is_empty() {
-                text.push_str(&i.quantity);
-                text.push(' ');
-            }
-            if !i.unit.is_empty() {
-                text.push_str(&i.unit);
-                text.push(' ');
-            }
-            text.push_str(&i.name);
-            text.trim().to_string()
+            [&i.quantity, &i.unit, &i.name]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(" ")
         })
+        .filter(|text| !text.is_empty())
         .collect()
 }
 
-fn create_instructions_list(sections: &[RecipeSection]) -> Vec<Value> {
+/// The steps, those of a named section grouped under its name. A section
+/// without one has its steps directly in the list: `HowToSection` needs a name.
+///
+/// Steps get no `name`: it should summarise the step, and `Step 1` does not.
+/// Their `url` is the anchor `recipe.html` gives them.
+fn create_instructions_list(sections: &[RecipeSection], page_url: &str) -> Vec<Value> {
     let mut instructions = Vec::new();
-    let has_named_sections = sections.iter().any(|s| s.name.is_some());
-
-    if has_named_sections {
-        // Use HowToSection grouping
-        for section in sections {
-            let steps: Vec<Value> = section
-                .steps
-                .iter()
-                .map(|step| {
-                    let text = step_to_text(step);
+    for (section_index, section) in sections.iter().enumerate() {
+        let steps = section
+            .steps
+            .iter()
+            .enumerate()
+            .filter_map(|(step_index, step)| {
+                let text = step_to_text(step);
+                (!text.is_empty()).then(|| {
                     json!({
                         "@type": "HowToStep",
-                        "text": text
+                        "text": text,
+                        "url": format!("{page_url}#step-{}-{}", section_index + 1, step_index + 1)
                     })
                 })
-                .collect();
+            });
 
-            if !steps.is_empty() {
-                let section_json = if let Some(name) = &section.name {
-                    json!({
+        match section.name.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() => {
+                let steps: Vec<Value> = steps.collect();
+                if !steps.is_empty() {
+                    instructions.push(json!({
                         "@type": "HowToSection",
                         "name": name,
                         "itemListElement": steps
-                    })
-                } else {
-                    // Anonymous section - just add steps directly
-                    json!({
-                        "@type": "HowToSection",
-                        "itemListElement": steps
-                    })
-                };
-                instructions.push(section_json);
+                    }));
+                }
             }
-        }
-    } else {
-        // Flat HowToStep list (no sections or single unnamed section)
-        let mut step_num = 0;
-        for section in sections {
-            for step in &section.steps {
-                step_num += 1;
-                let text = step_to_text(step);
-                instructions.push(json!({
-                    "@type": "HowToStep",
-                    "name": format!("Step {}", step_num),
-                    "text": text
-                }));
-            }
+            _ => instructions.extend(steps),
         }
     }
-
     instructions
 }
 
@@ -324,6 +325,18 @@ pub fn json_ld_script_content(schema: &Value) -> String {
 mod tests {
     use super::super::handlers::FeedData;
     use super::*;
+    use crate::indexer::cooklang_parser::parse_recipe;
+
+    const PAGE: &str = "https://example.test/recipes/1";
+
+    /// The schema of a recipe page made from `content`.
+    fn schema_of(content: &str) -> Value {
+        let parsed = parse_recipe(content).unwrap();
+        let mut recipe = sample_recipe_data();
+        recipe.metadata = parsed.metadata;
+        recipe.parsed_sections = Some(parsed.sections);
+        recipe_to_schema_json(&recipe, PAGE)
+    }
 
     /// Minimal RecipeData for schema tests; only fields relevant to the test are varied.
     fn sample_recipe_data() -> RecipeData {
@@ -358,7 +371,7 @@ mod tests {
         let mut recipe = sample_recipe_data();
         recipe.locale = "de".to_string();
 
-        let schema = recipe_to_schema_json(&recipe);
+        let schema = recipe_to_schema_json(&recipe, PAGE);
 
         assert_eq!(schema["inLanguage"], json!("de"));
     }
@@ -367,7 +380,7 @@ mod tests {
     fn test_schema_omits_in_language_when_locale_absent() {
         let recipe = sample_recipe_data();
 
-        let schema = recipe_to_schema_json(&recipe);
+        let schema = recipe_to_schema_json(&recipe, PAGE);
 
         assert!(schema.get("inLanguage").is_none());
     }
@@ -385,10 +398,111 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_number() {
-        assert_eq!(extract_number("30 minutes"), Some(30));
-        assert_eq!(extract_number("1 hour"), Some(1));
-        assert_eq!(extract_number("no number"), None);
+    fn durations_are_right_or_left_out() {
+        for (text, expected) in [
+            ("1 hr 30 min", Some("PT1H30M")),
+            ("1 hour and 30 minutes", Some("PT1H30M")),
+            ("1h30m", Some("PT1H30M")),
+            ("2.25 hours", Some("PT2H15M")),
+            ("10-15 min", Some("PT10M")),
+            ("10 – 15 min.", Some("PT10M")),
+            ("90", Some("PT1H30M")),
+            ("2 days", Some("PT48H")),
+            ("0 minutes", None),
+            ("0S", None),
+            ("3 weeks", None),
+            ("1 1/2 hours", None),
+            ("1 hour, overnight", None),
+            ("a while", None),
+            ("1 hour 30", None),
+            ("99999999999999999999 days", None),
+            ("", None),
+        ] {
+            assert_eq!(format_iso_duration(text).as_deref(), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_yield_is_a_bare_number_only_for_servings() {
+        for (text, expected) in [
+            ("4", Some("4")),
+            ("4 servings", Some("4")),
+            ("4 serving(s)", Some("4")),
+            ("6 people", Some("6")),
+            ("12 rolls", Some("12 rolls")),
+            ("2-4", Some("2-4")),
+            ("0", None),
+            (" ", None),
+        ] {
+            assert_eq!(recipe_yield(text).as_deref(), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn urls_are_encoded_and_the_page_is_the_url_of_the_recipe() {
+        let mut recipe = sample_recipe_data();
+        recipe.image_url = "https://example.com/Feta Eggs.jpg".to_string();
+        recipe.source_url = "https://example.com/Käse %231.cook".to_string();
+
+        let schema = recipe_to_schema_json(&recipe, PAGE);
+
+        assert_eq!(schema["image"], "https://example.com/Feta%20Eggs.jpg");
+        assert_eq!(schema["url"], PAGE);
+        assert_eq!(
+            schema["isBasedOn"],
+            "https://example.com/K%C3%A4se%20%231.cook"
+        );
+    }
+
+    #[test]
+    fn a_recipe_without_an_image_claims_none() {
+        let schema = recipe_to_schema_json(&sample_recipe_data(), PAGE);
+        assert!(schema.get("image").is_none());
+    }
+
+    #[test]
+    fn stored_tags_stand_in_when_the_metadata_has_none() {
+        let mut recipe = sample_recipe_data();
+        recipe.metadata = parse_recipe("---\ntitle: Soup\n---\nBoil.\n")
+            .unwrap()
+            .metadata;
+        recipe.tags = vec!["soup".to_string(), "quick".to_string()];
+        assert_eq!(
+            recipe_to_schema_json(&recipe, PAGE)["keywords"],
+            "soup, quick"
+        );
+    }
+
+    #[test]
+    fn nutrition_comes_with_the_servings_it_is_for() {
+        let nutrition = "nutrition:\n  calories: 326 kcal\n  protein: 15 g";
+        let schema = schema_of(&format!("---\nservings: 4\n{nutrition}\n---\nBoil.\n"));
+        assert_eq!(
+            schema["nutrition"],
+            json!({
+                "@type": "NutritionInformation",
+                "calories": "326 calories",
+                "proteinContent": "15 g"
+            })
+        );
+
+        let schema = schema_of(&format!("---\n{nutrition}\n---\nBoil.\n"));
+        assert!(schema.get("nutrition").is_none());
+    }
+
+    #[test]
+    fn steps_link_to_the_page_and_only_named_sections_group_them() {
+        let schema = schema_of("Chop @leek{}.\n\n== Broth ==\n\nBoil @water{}.\n\nServe.\n");
+        assert_eq!(
+            schema["recipeInstructions"],
+            json!([
+                { "@type": "HowToStep", "text": "Chop leek.", "url": format!("{PAGE}#step-1-1") },
+                { "@type": "HowToSection", "name": "Broth", "itemListElement": [
+                    { "@type": "HowToStep", "text": "Boil water.", "url": format!("{PAGE}#step-2-1") },
+                    { "@type": "HowToStep", "text": "Serve.", "url": format!("{PAGE}#step-2-2") },
+                ]},
+            ])
+        );
     }
 
     #[test]

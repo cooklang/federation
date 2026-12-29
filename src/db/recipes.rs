@@ -486,6 +486,17 @@ pub async fn set_content_hash(pool: &DbPool, recipe_id: i64, content_hash: &str)
     Ok(())
 }
 
+/// Store the image of a recipe, or that it has none
+pub async fn set_image_url(pool: &DbPool, recipe_id: i64, image_url: Option<&str>) -> Result<()> {
+    sqlx::query("UPDATE recipes SET image_url = ? WHERE id = ?")
+        .bind(image_url.and_then(limits::web_url))
+        .bind(recipe_id)
+        .execute(pool)
+        .await?;
+
+    Ok(())
+}
+
 /// Get or create recipe by feed and external ID
 pub async fn get_or_create_recipe(pool: &DbPool, new_recipe: &NewRecipe) -> Result<(Recipe, bool)> {
     // Try to find existing recipe

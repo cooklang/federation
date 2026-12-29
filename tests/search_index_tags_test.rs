@@ -277,6 +277,32 @@ async fn rebuilding_keeps_servings_time_and_difficulty_already_stored() {
     assert_eq!(again.facts_filled, 0);
 }
 
+#[tokio::test]
+async fn rebuilding_gives_a_feed_recipe_the_image_it_declares() {
+    let pool = pool().await;
+    let content = "---\nimage: pics/stew.jpg\n---\nSimmer.\n";
+    let recipe_id = seed_with_facts(&pool, content, None, None, None).await;
+    let recipe = recipes::get_recipe(&pool, recipe_id).await.unwrap();
+    assert_eq!(recipe.image_url, None);
+    let dir = tempfile::tempdir().unwrap();
+    let index = SearchIndex::new(dir.path()).unwrap();
+
+    let stats = federation::cli::commands::backfill_locales(&pool, &index, true)
+        .await
+        .unwrap();
+    assert_eq!(stats.images_filled, 1);
+
+    let folder = recipe.enclosure_url.rsplit_once('/').unwrap().0;
+    let stored = recipes::get_recipe(&pool, recipe_id).await.unwrap();
+    assert_eq!(stored.image_url, Some(format!("{folder}/pics/stew.jpg")));
+
+    // Running it again changes nothing.
+    let again = federation::cli::commands::backfill_locales(&pool, &index, true)
+        .await
+        .unwrap();
+    assert_eq!(again.images_filled, 0);
+}
+
 fn ingredient_names(rows: Vec<federation::db::models::IngredientWithQuantity>) -> Vec<String> {
     let mut names: Vec<String> = rows.into_iter().map(|row| row.name).collect();
     names.sort();

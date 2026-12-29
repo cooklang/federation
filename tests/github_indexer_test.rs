@@ -424,6 +424,110 @@ async fn a_changed_file_refreshes_title_content_and_image() {
     );
 }
 
+/// The stored image URLs by recipe title, without the server's address.
+async fn images(h: &Harness, repo: &FakeRepo) -> Vec<(String, Option<String>)> {
+    let base = format!("{}/alice/recipes/main/", repo.server.url());
+    let mut images: Vec<_> = db::recipes::list_all_recipes(&h.pool, 100, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.title, r.image_url.map(|url| url.replace(&base, ""))))
+        .collect();
+    images.sort();
+    images
+}
+
+fn image(title: &str, url: Option<&str>) -> (String, Option<String>) {
+    (title.to_string(), url.map(str::to_string))
+}
+
+#[tokio::test]
+async fn an_unchanged_recipe_follows_the_images_of_its_repository() {
+    let h = Harness::new().await;
+    let mut repo = FakeRepo::new("alice", "recipes").await;
+    let cake = ("Cake.cook", "Bake @flour{}.\n");
+    let soup = (
+        "Soup.cook",
+        "---\nimage: https://example.com/soup.jpg\n---\nBoil.\n",
+    );
+    repo.set_files(&[cake, soup]).await;
+    let indexer = h.indexer(&repo);
+    let feed_id = indexer.add_repository(&repo.url()).await.unwrap();
+
+    // As left by a version that did not read the image of a recipe.
+    sqlx::query("UPDATE recipes SET image_url = NULL")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    repo.set_files(&[cake, soup, ("Cake.jpg", "jpg")]).await;
+    indexer.index_repository(feed_id).await.unwrap();
+    assert_eq!(
+        images(&h, &repo).await,
+        vec![
+            image("Cake", Some("Cake.jpg")),
+            image("Soup", Some("https://example.com/soup.jpg")),
+        ]
+    );
+
+    repo.set_files(&[cake, soup]).await;
+    indexer.index_repository(feed_id).await.unwrap();
+    assert_eq!(images(&h, &repo).await[0], image("Cake", None));
+}
+
+#[tokio::test]
+async fn a_cut_off_file_list_takes_no_images_away() {
+    let h = Harness::new().await;
+    let mut repo = FakeRepo::new("alice", "recipes").await;
+    let cake = ("Cake.cook", "Bake @flour{}.\n");
+    repo.set_files(&[cake, ("Cake.jpg", "jpg")]).await;
+    let indexer = h.indexer(&repo);
+    let feed_id = indexer.add_repository(&repo.url()).await.unwrap();
+
+    repo.truncated = true;
+    repo.set_files(&[cake]).await;
+    indexer.index_repository(feed_id).await.unwrap();
+    assert_eq!(
+        images(&h, &repo).await,
+        vec![image("Cake", Some("Cake.jpg"))]
+    );
+}
+
+#[tokio::test]
+async fn a_declared_image_is_looked_up_in_the_repository() {
+    let h = Harness::new().await;
+    let mut repo = FakeRepo::new("alice", "recipes").await;
+    repo.set_files(&[
+        ("d/beside.cook", "---\nimage: pics/a.jpg\n---\nStir.\n"),
+        ("d/pics/a.jpg", "jpg"),
+        ("d/root.cook", "---\nimage: images/b.jpg\n---\nStir.\n"),
+        ("images/b.jpg", "jpg"),
+        ("d/slash.cook", "---\nimage: /images/b.jpg\n---\nStir.\n"),
+        ("d/up.cook", "---\nimage: ../images/b.jpg\n---\nStir.\n"),
+        ("d/missing.cook", "---\nimage: gone.jpg\n---\nStir.\n"),
+        ("d/sibling.cook", "---\nimage: gone.jpg\n---\nStir.\n"),
+        ("d/sibling.png", "png"),
+        ("d/hash.cook", "---\nimage: 'no #1.jpg'\n---\nStir.\n"),
+        ("d/no #1.jpg", "jpg"),
+        ("d/encoded.cook", "---\nimage: no%20%231.jpg\n---\nStir.\n"),
+    ])
+    .await;
+    h.indexer(&repo).add_repository(&repo.url()).await.unwrap();
+
+    assert_eq!(
+        images(&h, &repo).await,
+        vec![
+            image("Beside", Some("d/pics/a.jpg")),
+            image("Encoded", Some("d/no %231.jpg")),
+            image("Hash", Some("d/no %231.jpg")),
+            image("Missing", None),
+            image("Root", Some("images/b.jpg")),
+            image("Sibling", Some("d/sibling.png")),
+            image("Slash", Some("images/b.jpg")),
+            image("Up", Some("images/b.jpg")),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn a_file_removed_from_the_repository_is_removed_from_db_and_search() {
     let h = Harness::new().await;

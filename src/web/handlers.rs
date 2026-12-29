@@ -566,7 +566,7 @@ pub async fn recipe_detail(
 
 /// Render the recipe detail page, including its Schema.org JSON-LD block.
 fn render_recipe_page(recipe_data: RecipeData, canonical_url: String) -> Result<String> {
-    let schema = super::schema::recipe_to_schema_json(&recipe_data);
+    let schema = super::schema::recipe_to_schema_json(&recipe_data, &canonical_url);
     let schema_json = super::schema::json_ld_script_content(&schema);
 
     let meta_description = recipe_meta_description(&recipe_data.title, &recipe_data.summary);
@@ -972,6 +972,45 @@ mod tests {
             !html.contains("<script>document.documentElement"),
             "the title must not appear as markup anywhere on the page"
         );
+    }
+
+    #[test]
+    fn nutrition_in_the_schema_is_also_shown_on_the_page() {
+        let mut recipe = recipe_titled("Soup");
+        recipe.metadata = parse_recipe_for_view(
+            "---\nservings: 2\nnutrition:\n  kcal: 326\n  saturated fat: 4 g\n---\nBoil.\n",
+        )
+        .unwrap()
+        .metadata;
+
+        let html =
+            render_recipe_page(recipe, "https://example.test/recipes/1".to_string()).unwrap();
+
+        assert!(json_ld_block(&html).contains("\"saturatedFatContent\": \"4 g\""));
+        assert!(html.contains("326 calories, 4 g saturated fat"), "{html}");
+    }
+
+    #[test]
+    fn step_links_in_the_schema_lead_to_steps_on_the_page() {
+        let mut recipe = recipe_titled("Soup");
+        recipe.parsed_sections = Some(
+            parse_recipe_for_view("Chop.\n\n== Broth ==\n\nBoil.\n\nServe.\n")
+                .unwrap()
+                .sections,
+        );
+
+        let page = "https://example.test/recipes/1";
+        let html = render_recipe_page(recipe, page.to_string()).unwrap();
+
+        let anchors: Vec<&str> = json_ld_block(&html)
+            .split(&format!("{page}#"))
+            .skip(1)
+            .map(|rest| rest.split('"').next().unwrap())
+            .collect();
+        assert_eq!(anchors, ["step-1-1", "step-2-1", "step-2-2"]);
+        for anchor in anchors {
+            assert!(html.contains(&format!("id=\"{anchor}\"")), "{anchor}");
+        }
     }
 
     #[test]

@@ -266,6 +266,17 @@ imported again, so back up the database first if you want to keep them.
 
 Recipes of moved or renamed GitHub files now keep their address.
 
+### Recipe markup release (search index rebuild recommended)
+
+Recipe pages describe themselves better to search engines, and recipes get images
+they were missing. The markup is right as soon as the new version runs. Images are
+stored, so recipes imported earlier need the full rebuild, and GitHub recipes also
+the sync after it, which looks up their images in the repository. Stop the app first:
+
+```bash
+federation backfill-locales --force
+```
+
 ### Import retry release (search index rebuild recommended)
 
 A GitHub file or feed entry that fails to import is now retried on the next run

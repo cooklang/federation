@@ -1,7 +1,8 @@
 // Cooklang parser integration for recipe parsing and structured data extraction
 use anyhow::{Context, Result};
 use cooklang::analysis::{CheckOptions, CheckResult};
-use cooklang::metadata::{CooklangValueExt, StdKey};
+use cooklang::metadata::{CooklangValueExt, Metadata, RecipeTime, StdKey};
+use cooklang::nutrition::NutritionValue;
 use cooklang::{Content, Converter, CooklangParser, Extensions, Item, ParseOptions};
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value as YamlValue;
@@ -56,7 +57,36 @@ pub struct RecipeMetadata {
     pub author: Option<String>,
     pub source: Option<String>,
     pub image: Option<String>,
+    /// Nutrition values per serving: schema.org property and amount with unit.
+    #[serde(default)]
+    pub nutrition: Vec<(String, String)>,
     pub custom: Vec<(String, String)>,
+}
+
+impl RecipeMetadata {
+    /// The nutrition values for readers: `326 calories, 4 g saturated fat`.
+    /// `None` without any.
+    pub fn nutrition_text(&self) -> Option<String> {
+        let values: Vec<String> = self
+            .nutrition
+            .iter()
+            .map(|(property, amount)| {
+                if property == "calories" {
+                    return amount.clone();
+                }
+                // `saturatedFatContent` is `saturated fat`
+                let mut text = format!("{amount} ");
+                for c in property.trim_end_matches("Content").chars() {
+                    if c.is_ascii_uppercase() {
+                        text.push(' ');
+                    }
+                    text.push(c.to_ascii_lowercase());
+                }
+                text
+            })
+            .collect();
+        (!values.is_empty()).then(|| values.join(", "))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -206,6 +236,104 @@ fn summarize_warnings<T: std::fmt::Display>(warnings: impl Iterator<Item = T>) -
     (count > 0).then(|| format!("{count} in total, first: {}", quoted.join("; ")))
 }
 
+/// `text` without surrounding whitespace, unless nothing is left.
+fn non_empty(text: &str) -> Option<String> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// The text of a standard key; the elements of a list are joined.
+fn text_of(meta: &Metadata, key: StdKey) -> Option<String> {
+    let value = meta.get(key)?;
+    match value.as_sequence() {
+        Some(list) => {
+            let parts: Vec<_> = list.iter().filter_map(|v| v.as_str_like()).collect();
+            non_empty(&parts.join(", "))
+        }
+        None => non_empty(&value.as_str_like()?),
+    }
+}
+
+/// The recipe's author; when none is named, the author of its source, also from
+/// `source: {name: ..., author: ...}`, which the cooklang crate does not read.
+fn author(meta: &Metadata) -> Option<String> {
+    match meta.author() {
+        Some(author) => author.name().and_then(non_empty),
+        None => non_empty(&meta.get(StdKey::Source)?.get("author")?.as_str_like()?),
+    }
+}
+
+/// The `nutrition:` amounts that schema.org has a property for.
+fn nutrition(meta: &Metadata) -> Vec<(String, String)> {
+    let mut values: Vec<(String, String)> = Vec::new();
+    for entry in meta.nutrition().unwrap_or_default() {
+        let (Some(nutrient), NutritionValue::Amount { amount, unit }) =
+            (entry.nutrient, &entry.value)
+        else {
+            continue;
+        };
+        // `salt` shares the property of sodium, but is another amount.
+        if nutrient.schema.is_empty()
+            || nutrient.name == "salt"
+            || values
+                .iter()
+                .any(|(property, _)| property == nutrient.schema)
+        {
+            continue;
+        }
+        let amount = nutrient.format_amount(*amount);
+        let amount = match amount.split_once('.') {
+            Some((whole, decimals)) if decimals.bytes().all(|b| b == b'0') => whole,
+            _ => &amount,
+        };
+        let unit = if nutrient.energy { "calories" } else { unit };
+        values.push((nutrient.schema.to_string(), format!("{amount} {unit}")));
+    }
+    values
+}
+
+/// The key with the total time, when it is not one of the standard names.
+fn total_time_key(meta: &Metadata) -> Option<&'static str> {
+    if meta.get(StdKey::Time).is_some() {
+        return None;
+    }
+    ["total time", "total_time"]
+        .into_iter()
+        .find(|key| meta.get(*key).is_some())
+}
+
+/// Total, preparation and cooking time for display. A time that cooklang cannot
+/// read (`1 hr 30 min`) is kept as written.
+fn times(meta: &Metadata) -> (Option<String>, Option<String>, Option<String>) {
+    let converter = Converter::default();
+    let in_minutes = |minutes: u32| format!("{minutes} minutes");
+    let single = |value: &YamlValue| match value.as_minutes(&converter) {
+        Some(minutes) => Some(in_minutes(minutes)),
+        None => non_empty(&value.as_str_like()?),
+    };
+
+    let mut total = total_time_key(meta)
+        .and_then(|key| meta.get(key))
+        .and_then(single);
+    let mut prep = meta.get(StdKey::PrepTime).and_then(single);
+    let mut cook = meta.get(StdKey::CookTime).and_then(single);
+    if let Some(time) = meta.get(StdKey::Time) {
+        match time.as_time(&converter) {
+            // `time: {prep: ..., cook: ...}`
+            Some(RecipeTime::Composed {
+                prep_time,
+                cook_time,
+            }) => {
+                prep = prep.or(prep_time.map(in_minutes));
+                cook = cook.or(cook_time.map(in_minutes));
+            }
+            Some(RecipeTime::Total(minutes)) => total = Some(in_minutes(minutes)),
+            None => total = single(time),
+        }
+    }
+    (total, prep, cook)
+}
+
 /// Parse a Cooklang recipe string into structured data
 pub fn parse_recipe(content: &str) -> Result<ParsedRecipeData> {
     parse(content, true)
@@ -267,31 +395,21 @@ fn parse(content: &str, log_warnings: bool) -> Result<ParsedRecipeData> {
 
     let mut custom = Vec::new();
     for (key, value) in &meta.map {
-        // Skip standard metadata fields
-        let key_str = key.as_str();
         // Only drop the raw `locale` key when we actually captured it as a typed
         // locale; otherwise an unparseable value would vanish entirely, so let it
         // fall through to `custom`.
-        let locale_captured = key_str == Some("locale") && declared_locale.is_some();
-        if !locale_captured
-            && !matches!(
-                key_str,
-                Some("tags")
-                    | Some("title")
-                    | Some("description")
-                    | Some("servings")
-                    | Some("time")
-                    | Some("difficulty")
-                    | Some("course")
-                    | Some("prep time")
-                    | Some("cook time")
-                    | Some("cuisine")
-                    | Some("diet")
-                    | Some("author")
-                    | Some("source")
-                    | Some("image")
-            )
-        {
+        let shown_elsewhere = match key.as_str() {
+            Some("locale") => declared_locale.is_some(),
+            Some(name) => {
+                // The value of a standard key, under whichever of its names
+                // it was read from.
+                name.parse::<StdKey>()
+                    .is_ok_and(|std| meta.get(std).is_some_and(|read| std::ptr::eq(read, value)))
+                    || total_time_key(meta) == Some(name)
+            }
+            None => false,
+        };
+        if !shown_elsewhere {
             if let (Some(k), Some(v)) = (key.as_str(), value.as_str()) {
                 custom.push((k.to_string(), v.to_string()));
             }
@@ -301,83 +419,35 @@ fn parse(content: &str, log_warnings: bool) -> Result<ParsedRecipeData> {
     let metadata = if tags.is_empty() && meta.map.is_empty() {
         None
     } else {
-        // Extract time information - handle both "time" field and composed prep/cook times
-        let (time_str, prep_str, cook_str) =
-            if let Some(recipe_time) = meta.time(&Converter::default()) {
-                match recipe_time {
-                    cooklang::metadata::RecipeTime::Total(minutes) => {
-                        (Some(format!("{minutes} minutes")), None, None)
-                    }
-                    cooklang::metadata::RecipeTime::Composed {
-                        prep_time,
-                        cook_time,
-                    } => {
-                        let prep = prep_time.map(|m| format!("{m} minutes"));
-                        let cook = cook_time.map(|m| format!("{m} minutes"));
-                        (None, prep, cook)
-                    }
-                }
-            } else {
-                // Fallback to raw metadata fields
-                let prep = meta
-                    .map
-                    .get("prep time")
-                    .or_else(|| meta.map.get("prep_time"))
-                    .and_then(|p| p.as_str())
-                    .map(|p| p.to_string());
-                let cook = meta
-                    .map
-                    .get("cook time")
-                    .or_else(|| meta.map.get("cook_time"))
-                    .and_then(|c| c.as_str())
-                    .map(|c| c.to_string());
-                (None, prep, cook)
-            };
+        let (time_str, prep_str, cook_str) = times(meta);
 
         Some(RecipeMetadata {
             tags,
-            title: meta
-                .map
-                .get("title")
-                .and_then(|t| t.as_str())
-                .map(|t| t.to_string()),
+            title: meta.title().map(|t| t.to_string()),
             locale: declared_locale,
             description: meta.description().map(|d| d.to_string()),
             servings: meta.servings().map(|s| format!("{s}")),
             time: time_str,
-            difficulty: meta
-                .map
-                .get("difficulty")
-                .and_then(|d| d.as_str())
-                .map(|d| d.to_string()),
-            course: meta
-                .map
-                .get("course")
-                .and_then(|c| c.as_str())
-                .map(|c| c.to_string()),
+            difficulty: text_of(meta, StdKey::Difficulty),
+            course: text_of(meta, StdKey::Course),
             prep_time: prep_str,
             cook_time: cook_str,
-            cuisine: meta
-                .map
-                .get("cuisine")
-                .and_then(|c| c.as_str())
-                .map(|c| c.to_string()),
-            diet: meta
-                .map
-                .get("diet")
-                .and_then(|d| d.as_str())
-                .map(|d| d.to_string()),
-            author: meta.author().and_then(|a| a.name().map(|n| n.to_string())),
+            cuisine: text_of(meta, StdKey::Cuisine),
+            diet: text_of(meta, StdKey::Diet),
+            author: author(meta),
             source: meta
-                .map
-                .get("source")
+                .get(StdKey::Source)
                 .and_then(|s| s.as_str())
                 .map(|s| s.to_string()),
-            image: meta
-                .map
-                .get("image")
-                .and_then(|i| i.as_str())
-                .map(|i| i.to_string()),
+            image: meta.get(StdKey::Images).and_then(|images| {
+                // `images` can list several: the first one is the recipe's.
+                let first = match images.as_sequence() {
+                    Some(list) => list.first()?,
+                    None => images,
+                };
+                non_empty(first.as_str()?)
+            }),
+            nutrition: nutrition(meta),
             custom,
         })
     };
@@ -511,6 +581,7 @@ fn parse(content: &str, log_warnings: bool) -> Result<ParsedRecipeData> {
                 }
                 Content::Text(text) => {
                     // These are notes (lines starting with --)
+                    let text = text.text();
                     let text = text.trim();
                     if text != "-" && !text.is_empty() {
                         section_notes.push(text.to_string());
@@ -560,6 +631,89 @@ Heat in #oven{} for ~{20%minutes}.
         assert_eq!(parsed.cookware.len(), 1);
         assert_eq!(parsed.timers.len(), 1);
         assert!(!parsed.sections.is_empty());
+    }
+
+    fn metadata(front_matter: &str) -> RecipeMetadata {
+        parse_recipe(&format!("---\n{front_matter}\n---\nStir.\n"))
+            .unwrap()
+            .metadata
+            .expect("metadata should be present")
+    }
+
+    #[test]
+    fn alternative_key_names_are_read_and_not_repeated_as_custom() {
+        let m = metadata(
+            "serves: 8\ncategory: Soups\nintroduction: Warming.\npicture: soup.jpg\nprep_time: 5 min\ncook_time: 1h",
+        );
+
+        assert_eq!(m.servings.as_deref(), Some("8"));
+        assert_eq!(m.course.as_deref(), Some("Soups"));
+        assert_eq!(m.description.as_deref(), Some("Warming."));
+        assert_eq!(m.image.as_deref(), Some("soup.jpg"));
+        assert_eq!(m.prep_time.as_deref(), Some("5 minutes"));
+        assert_eq!(m.cook_time.as_deref(), Some("60 minutes"));
+        assert_eq!(m.custom, vec![]);
+    }
+
+    #[test]
+    fn an_alternative_key_next_to_its_main_key_stays_visible() {
+        let m = metadata("course: Dinner\ncategory: Soups");
+
+        assert_eq!(m.course.as_deref(), Some("Dinner"));
+        assert_eq!(
+            m.custom,
+            vec![("category".to_string(), "Soups".to_string())]
+        );
+    }
+
+    #[test]
+    fn lists_are_read_where_one_value_is_expected() {
+        let m = metadata("course: [dinner, soup]\nimages: [a.jpg, b.jpg]");
+
+        assert_eq!(m.course.as_deref(), Some("dinner, soup"));
+        assert_eq!(m.image.as_deref(), Some("a.jpg"));
+    }
+
+    #[test]
+    fn the_author_of_the_source_is_the_author_unless_one_is_named() {
+        let source = "source:\n  name: Meal Plan\n  author: Nisha Vora";
+        assert_eq!(metadata(source).author.as_deref(), Some("Nisha Vora"));
+        assert_eq!(
+            metadata(&format!("author: Ian\n{source}"))
+                .author
+                .as_deref(),
+            Some("Ian")
+        );
+    }
+
+    #[test]
+    fn nutrition_amounts_are_named_by_their_schema_property() {
+        let m = metadata(
+            "nutrition:\n  calories: 326 kcal\n  fat: 4 g\n  salt: 2 g\n  zinc: 1 mg\n  sugar: a lot",
+        );
+        assert_eq!(
+            m.nutrition,
+            vec![
+                ("calories".to_string(), "326 calories".to_string()),
+                ("fatContent".to_string(), "4 g".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn times_are_kept_independently_and_as_written_when_not_understood() {
+        let m = metadata("time: 1 hr 30 min\nprep time: 10 min\ncook time: a while");
+        assert_eq!(m.time.as_deref(), Some("1 hr 30 min"));
+        assert_eq!(m.prep_time.as_deref(), Some("10 minutes"));
+        assert_eq!(m.cook_time.as_deref(), Some("a while"));
+
+        let m = metadata("time: 45 min\nprep time: 10 min");
+        assert_eq!(m.time.as_deref(), Some("45 minutes"));
+        assert_eq!(m.prep_time.as_deref(), Some("10 minutes"));
+
+        let m = metadata("total time: 2h");
+        assert_eq!(m.time.as_deref(), Some("120 minutes"));
+        assert_eq!(m.custom, vec![]);
     }
 
     #[test]
@@ -671,9 +825,9 @@ locale: de
             (format!("---\ntags: {list}\n---\nStir.\n"), first),
             (format!("---\ntags: [{list}]\n---\nStir.\n"), first),
             (format!(">> tags: {list}\n\nStir.\n"), first),
-            // Checked by cooklang like `tags`, though never read as tags.
-            (format!("---\ntag: [{list}]\n---\nStir.\n"), &[]),
-            (format!(">> tag: {list}\n\nStir.\n"), &[]),
+            // The alternative name is read and checked by cooklang like `tags`.
+            (format!("---\ntag: [{list}]\n---\nStir.\n"), first),
+            (format!(">> tag: {list}\n\nStir.\n"), first),
         ] {
             let metadata = parse_recipe(&content).unwrap().metadata.unwrap();
             assert_eq!(metadata.tags, expected, "{}", &content[..20]);

@@ -36,13 +36,25 @@ pub async fn run_blocking<T: Send + 'static>(
         .map_err(|e| crate::Error::Internal(format!("Processing failed: {e}")))
 }
 
+/// Whether image links to `host` stop working after some days: Instagram and
+/// Facebook sign them with an expiry date. A stored one is soon a broken image.
+fn serves_expiring_links(host: &str) -> bool {
+    ["cdninstagram.com", "fbcdn.net"].iter().any(|domain| {
+        host.strip_suffix(domain)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    })
+}
+
 /// Resolve an image URL against a base URL.
 /// If the image URL is already absolute, return it as-is.
 /// If relative, resolve it against the base URL's path.
-/// `None` for anything [`limits::web_url`] refuses.
+/// `None` for anything [`limits::web_url`] refuses, and for links that expire.
 pub fn resolve_image_url(image_url: &str, base_url: &str) -> Option<String> {
     // Try parsing as absolute URL first
-    if url::Url::parse(image_url).is_ok() {
+    if let Ok(url) = url::Url::parse(image_url) {
+        if url.host_str().is_some_and(serves_expiring_links) {
+            return None;
+        }
         return limits::web_url(image_url).map(str::to_string);
     }
 
@@ -54,6 +66,15 @@ pub fn resolve_image_url(image_url: &str, base_url: &str) -> Option<String> {
     }
 
     None
+}
+
+/// The image a recipe declares in its metadata, see [`resolve_image_url`].
+pub fn metadata_image_url(
+    parsed: &crate::indexer::ParsedRecipeData,
+    base_url: &str,
+) -> Option<String> {
+    let image = parsed.metadata.as_ref()?.image.as_deref()?;
+    resolve_image_url(image, base_url)
 }
 
 #[cfg(test)]
