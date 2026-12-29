@@ -554,6 +554,13 @@ async fn store_entry(
     };
     let facts = entry_facts(entry, parsed_content.as_ref(), existing_recipe.as_ref());
 
+    // Image URL: prefer the feed entry's image, fall back to Cooklang metadata
+    let image_url = entry
+        .image_url
+        .as_deref()
+        .and_then(|image| resolve_image_url(image, enclosure_url))
+        .or_else(|| metadata_image_url(parsed_content.as_ref()?, enclosure_url));
+
     let downloaded = content.is_some();
     let result = match existing_recipe {
         Some(recipe) => {
@@ -579,6 +586,11 @@ async fn store_entry(
                     facts.difficulty.as_deref(),
                 )
                 .await?;
+                // Content that did not parse does not tell that the recipe
+                // has no image anymore.
+                if image_url.is_some() || parsed_content.is_some() {
+                    db::recipes::set_image_url(pool, recipe.id, image_url.as_deref()).await?;
+                }
             }
 
             // Update tags
@@ -590,18 +602,6 @@ async fn store_entry(
             ProcessResult::Updated(recipe.id)
         }
         None => {
-            // Determine image URL: prefer feed entry image, fallback to Cooklang metadata
-            let metadata_image = parsed_content
-                .as_ref()
-                .and_then(|parsed| parsed.metadata.as_ref())
-                .and_then(|m| m.image.clone());
-            let resolve = |img: String| resolve_image_url(&img, enclosure_url);
-            let image_url = entry
-                .image_url
-                .clone()
-                .and_then(resolve)
-                .or_else(|| metadata_image.and_then(resolve));
-
             // Create new recipe
             let new_recipe = NewRecipe {
                 feed_id,
@@ -677,7 +677,7 @@ pub struct CrawlResult {
     pub skipped_recipes: usize,
 }
 
-use crate::utils::resolve_image_url;
+use crate::utils::{metadata_image_url, resolve_image_url};
 
 /// Servings, total time and difficulty for a feed entry. Values the feed
 /// entry states win, and the `.cook` enclosure's Cooklang metadata fills the
@@ -758,6 +758,17 @@ mod tests {
             result,
             Some("https://example.com/images/photo.jpg".to_string())
         );
+    }
+
+    #[test]
+    fn test_resolve_image_url_refuses_links_that_expire() {
+        for url in [
+            "https://scontent-iad3-1.cdninstagram.com/v/a.jpg?oe=69",
+            "https://scontent.xx.fbcdn.net/v/a.jpg?oe=69",
+        ] {
+            assert_eq!(resolve_image_url(url, "https://example.com/a.cook"), None);
+        }
+        assert!(resolve_image_url("https://notfbcdn.net/a.jpg", "https://example.com/").is_some());
     }
 
     #[test]
@@ -1172,6 +1183,40 @@ mod tests {
             ingredient_names(&pool, recipe_id_of(result)).await,
             vec!["beef", "peanut"]
         );
+    }
+
+    #[tokio::test]
+    async fn an_updated_feed_recipe_gets_the_image_of_its_new_content() {
+        let (pool, recipe_id) = seeded_pool().await;
+        let stored = db::recipes::get_recipe(&pool, recipe_id).await.unwrap();
+        assert_eq!(stored.image_url, None);
+        let mut entry = entry_with(crate::crawler::parser::RecipeMetadata::default());
+        entry.id = stored.external_id.clone();
+        let update = |content: &'static str| {
+            let (pool, stored, entry) = (pool.clone(), stored.clone(), entry.clone());
+            async move {
+                store_entry(
+                    &pool,
+                    stored.feed_id,
+                    &entry,
+                    "https://example.com/stew.cook",
+                    Some(stored.clone()),
+                    fetched(content),
+                )
+                .await
+                .unwrap();
+                db::recipes::get_recipe(&pool, stored.id)
+                    .await
+                    .unwrap()
+                    .image_url
+            }
+        };
+
+        let image = Some("https://example.com/stew.jpg".to_string());
+        assert_eq!(update("---\nimage: stew.jpg\n---\nSimmer.\n").await, image);
+        // Content that does not parse tells nothing about the image.
+        assert_eq!(update("Stir @salt{%}.\n").await, image);
+        assert_eq!(update("Simmer.\n").await, None);
     }
 
     #[tokio::test]

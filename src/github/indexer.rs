@@ -11,6 +11,7 @@ use crate::{
     Error, Result,
 };
 use futures::stream::{self, StreamExt};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -179,14 +180,15 @@ impl GitHubIndexer {
             .filter(|entry| is_cook_file(entry))
             .map(|entry| entry.path.clone())
             .collect();
-        let images: Arc<HashSet<String>> = Arc::new(
-            tree.tree
+        let files = Arc::new(RepoFiles {
+            paths: tree
+                .tree
                 .iter()
-                .map(|entry| &entry.path)
-                .filter(|path| IMAGE_EXTENSIONS.iter().any(|ext| path.ends_with(ext)))
-                .cloned()
+                .filter(|entry| entry.entry_type == "blob")
+                .map(|entry| entry.path.clone())
                 .collect(),
-        );
+            complete: !tree.truncated,
+        });
 
         // The files to index, as owned data
         let cook_files = self.files_to_index(&tree.tree);
@@ -221,10 +223,10 @@ impl GitHubIndexer {
             .map(|(path, sha)| {
                 let indexer = self.clone();
                 let github_feed = github_feed.clone();
-                let images = Arc::clone(&images);
+                let files = Arc::clone(&files);
                 async move {
                     indexer
-                        .index_recipe(&github_feed, &path, &sha, &images)
+                        .index_recipe(&github_feed, &path, &sha, &files)
                         .await
                 }
             })
@@ -401,7 +403,7 @@ impl GitHubIndexer {
         github_feed: &crate::db::models::GitHubFeed,
         file_path: &str,
         file_sha: &str,
-        images: &HashSet<String>,
+        files: &RepoFiles,
     ) -> Result<Option<i64>> {
         debug!("Indexing recipe: {}", file_path);
 
@@ -411,6 +413,10 @@ impl GitHubIndexer {
         if let Some(existing) = &existing {
             if existing.file_sha == file_sha {
                 debug!("Recipe {} hasn't changed, skipping", file_path);
+                if files.complete {
+                    self.refresh_image(github_feed, existing.recipe_id, file_path, files)
+                        .await?;
+                }
                 return Ok(Some(existing.recipe_id));
             }
         }
@@ -445,12 +451,6 @@ impl GitHubIndexer {
             .as_ref()
             .ok()
             .map(|parsed_data| parsed_data.facts.clone());
-        let metadata_image = parsed
-            .as_ref()
-            .ok()
-            .and_then(|parsed_data| parsed_data.metadata.as_ref())
-            .and_then(|m| m.image.clone());
-
         // Locale: declared `locale:` metadata wins, otherwise detected from text.
         let locale = parsed
             .as_ref()
@@ -461,20 +461,7 @@ impl GitHubIndexer {
             None => (None, None),
         };
 
-        // Look for image with the same name (sibling file) as fallback
-        let sibling_image_url = Self::find_recipe_image(
-            file_path,
-            images,
-            &github_feed.owner,
-            &github_feed.repo_name,
-            &github_feed.default_branch,
-        );
-
-        // Prioritize metadata image, fallback to sibling image file
-        // Resolve relative metadata image URLs against the raw content URL
-        let image_url = metadata_image
-            .and_then(|img| resolve_image_url(&img, &raw_url))
-            .or(sibling_image_url);
+        let image_url = self.recipe_image(github_feed, parsed.as_ref().ok(), file_path, files);
 
         let html_url = html_url(github_feed, file_path);
         let github_recipe = |recipe_id| self.new_github_recipe(github_feed, recipe_id, file_path);
@@ -658,33 +645,119 @@ impl GitHubIndexer {
             .collect()
     }
 
-    /// Find an image file for a recipe by looking for files with the same name
-    fn find_recipe_image(
-        recipe_path: &str,
-        images: &HashSet<String>,
-        owner: &str,
-        repo: &str,
-        branch: &str,
+    /// The image of a recipe: the one it declares, else the image file next to it
+    /// with the same name.
+    fn recipe_image(
+        &self,
+        github_feed: &crate::db::models::GitHubFeed,
+        parsed: Option<&crate::indexer::ParsedRecipeData>,
+        file_path: &str,
+        files: &RepoFiles,
     ) -> Option<String> {
-        // Get the base path and filename without .cook extension
-        let recipe_base = recipe_path.strip_suffix(".cook")?;
+        let raw_url = |path: &str| {
+            self.config.raw_url(
+                &github_feed.owner,
+                &github_feed.repo_name,
+                &github_feed.default_branch,
+                path,
+            )
+        };
+        let declared = parsed
+            .and_then(|parsed| parsed.metadata.as_ref())
+            .and_then(|metadata| metadata.image.as_deref())
+            .and_then(|image| {
+                if url::Url::parse(image).is_ok() {
+                    return resolve_image_url(image, &raw_url(file_path));
+                }
+                match files.find_declared(file_path, image) {
+                    Some(path) => Some(raw_url(&path)),
+                    // The file may be in the part of the list that is cut off.
+                    None if !files.complete => resolve_image_url(image, &raw_url(file_path)),
+                    None => None,
+                }
+            });
+        declared.or_else(|| files.find_sibling(file_path).map(|path| raw_url(&path)))
+    }
 
-        // Look for matching image files
-        for ext in IMAGE_EXTENSIONS {
-            let image_path = format!("{recipe_base}{ext}");
-            if images.contains(&image_path) {
-                // Return raw.githubusercontent.com URL
-                return Some(format!(
-                    "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{image_path}"
-                ));
-            }
+    /// Bring the image of a recipe up to date whose own file has not changed:
+    /// image files come and go without it.
+    async fn refresh_image(
+        &self,
+        github_feed: &crate::db::models::GitHubFeed,
+        recipe_id: i64,
+        file_path: &str,
+        files: &RepoFiles,
+    ) -> Result<()> {
+        let recipe = db::recipes::get_recipe(&self.pool, recipe_id).await?;
+        let Some(content) = recipe.content else {
+            return Ok(());
+        };
+        let parsed = run_blocking(move || {
+            crate::indexer::cooklang_parser::parse_recipe_for_view(&content).ok()
+        })
+        .await?;
+        // Without its metadata, a stored image cannot be told to be outdated.
+        if parsed.is_none() {
+            return Ok(());
         }
 
-        None
+        let image_url = self.recipe_image(github_feed, parsed.as_ref(), file_path, files);
+        if image_url != recipe.image_url {
+            db::recipes::set_image_url(&self.pool, recipe_id, image_url.as_deref()).await?;
+        }
+        Ok(())
     }
 }
 
-/// Extensions of the image files looked for next to a recipe
+/// The files of a repository
+struct RepoFiles {
+    paths: HashSet<String>,
+    /// Whether GitHub listed all of them
+    complete: bool,
+}
+
+impl RepoFiles {
+    /// The file a recipe names as its image: relative to the recipe, or to the
+    /// top of the repository.
+    fn find_declared(&self, recipe_path: &str, image: &str) -> Option<String> {
+        let folder = recipe_path
+            .rsplit_once('/')
+            .map_or("", |(folder, _)| folder);
+        // The name may be written as in a URL, with `%20` for a space.
+        let decoded = urlencoding::decode(image).unwrap_or(Cow::Borrowed(image));
+        let mut candidates = [image, &decoded]
+            .into_iter()
+            .flat_map(|image| [folder, ""].map(|base| join_path(base, image)))
+            .flatten();
+        candidates.find(|path| self.paths.contains(path))
+    }
+
+    /// The image file next to a recipe with the same name.
+    fn find_sibling(&self, recipe_path: &str) -> Option<String> {
+        let recipe_base = recipe_path.strip_suffix(".cook")?;
+        IMAGE_EXTENSIONS
+            .iter()
+            .map(|ext| format!("{recipe_base}{ext}"))
+            .find(|path| self.paths.contains(path))
+    }
+}
+
+/// `path` starting from the folder `base`, without `.` and `..`. `None` when it
+/// leaves the repository.
+fn join_path(base: &str, path: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in base.split('/').chain(path.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
+}
+
 /// The page of a file on GitHub
 fn html_url(github_feed: &crate::db::models::GitHubFeed, file_path: &str) -> String {
     format!(
@@ -696,6 +769,7 @@ fn html_url(github_feed: &crate::db::models::GitHubFeed, file_path: &str) -> Str
 /// The stored SHA of a file whose import has not finished. No file has it.
 const IMPORT_UNFINISHED: &str = "";
 
+/// Extensions of the image files looked for next to a recipe
 const IMAGE_EXTENSIONS: [&str; 5] = [".jpg", ".jpeg", ".png", ".webp", ".gif"];
 
 fn is_cook_file(entry: &TreeEntry) -> bool {

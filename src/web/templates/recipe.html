@@ -91,6 +91,13 @@
                 </div>
                 {% endif %}
 
+                {% if let Some(nutrition) = metadata.nutrition_text() %}
+                <div class="metadata-pill">
+                    <span class="emoji">⚖️</span>
+                    <span>Per serving: <strong>{{ nutrition }}</strong></span>
+                </div>
+                {% endif %}
+
                 {% if let Some(author) = metadata.author %}
                 <div class="metadata-pill">
                     <span class="emoji">👤</span>
@@ -256,9 +263,10 @@
                     </div>
                     {% endif %}
 
+                    {% let section_number = loop.index %}
                     <ol class="space-y-4 {% if !loop.first %}mt-4{% endif %}">
                         {% for step in section.steps %}
-                        <li class="bg-gradient-to-r from-gray-50 to-orange-50 rounded-xl p-3 sm:p-4">
+                        <li id="step-{{ section_number }}-{{ loop.index }}" class="bg-gradient-to-r from-gray-50 to-orange-50 rounded-xl p-3 sm:p-4">
                             <div class="flex gap-3 sm:gap-4">
                                 <div class="step-number">{{ loop.index }}</div>
                                 <div class="flex-1">

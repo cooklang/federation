@@ -448,6 +448,8 @@ pub struct BackfillStats {
     /// Recipes with no stored ingredients whose ingredient list was filled
     /// from their Cooklang content.
     pub ingredients_filled: usize,
+    /// Web feed recipes without an image that were given the one they declare.
+    pub images_filled: usize,
 }
 
 /// Detect and store locales for recipes that don't have one.
@@ -476,6 +478,10 @@ pub struct BackfillStats {
 /// ingredients, and to recipes whose import was interrupted. A recipe with any
 /// ingredient that is not in its content keeps its list. A GitHub recipe with
 /// no stored tags gets the ones its file declares.
+///
+/// A web feed recipe without an image gets the one its content declares. The
+/// images of GitHub recipes depend on the files of the repository, so the next
+/// sync brings those up to date.
 ///
 /// Files that never reached the database cannot be repaired from it, so `force`
 /// also makes the next sync check every file of every GitHub repository.
@@ -523,6 +529,8 @@ pub async fn backfill_locales(
         let mut filled_facts: Vec<(i64, RecipeFacts)> = Vec::new();
         // Ingredient lists filled per recipe in this batch, likewise.
         let mut filled_ingredients: Vec<(i64, Vec<RecipeIngredient>)> = Vec::new();
+        // Images filled per recipe in this batch, likewise.
+        let mut filled_images: Vec<(i64, String)> = Vec::new();
 
         for mut recipe in batch {
             last_id = recipe.id;
@@ -596,6 +604,14 @@ pub async fn backfill_locales(
                 }
             }
 
+            if let (None, None, Some(parsed)) = (&recipe.image_url, &extras.file_path, &parsed) {
+                if let Some(image) = crate::utils::metadata_image_url(parsed, &recipe.enclosure_url)
+                {
+                    recipe.image_url = Some(image.clone());
+                    filled_images.push((recipe.id, image));
+                }
+            }
+
             search_index.index_recipe_full(&mut writer, &recipe, &extras)?;
 
             resolved.push((recipe.id, locale));
@@ -620,6 +636,11 @@ pub async fn backfill_locales(
         for (recipe_id, rows) in filled_ingredients {
             crate::db::ingredients::set_recipe_ingredients(pool, recipe_id, &rows).await?;
             stats.ingredients_filled += 1;
+        }
+
+        for (recipe_id, image) in filled_images {
+            crate::db::recipes::set_image_url(pool, recipe_id, Some(&image)).await?;
+            stats.images_filled += 1;
         }
 
         for (recipe_id, locale) in resolved {
