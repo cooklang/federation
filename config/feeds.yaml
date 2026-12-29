@@ -146,13 +146,16 @@ feeds:
     title: "Ignacio Garcia's Cookbook"
     feed_type: github
     branch: "main"
-    enabled: true
+    enabled: false
     tags:
       - cookbook
       - github
     notes: "Found via GitHub search (75 recipes, ⭐ 0)"
     added_by: "@dubadub"
     added_at: "2025-10-24"
+    disabled_at: "2026-12-29"
+    disabled_by: "dubadub"
+    disabled_reason: "Repository no longer exists (GitHub returns 404)"
 
   - url: "https://github.com/algorist-ahmad/recipes"
     title: "algorist-ahmad's Recipes"
@@ -245,13 +248,16 @@ feeds:
     title: "crhuber's Cooking Recipes"
     feed_type: github
     branch: "master"
-    enabled: true
+    enabled: false
     tags:
       - cookbook
       - github
     notes: "Found via GitHub search (55 recipes, ⭐ 1)"
     added_by: "@dubadub"
     added_at: "2025-10-24"
+    disabled_at: "2026-12-29"
+    disabled_by: "dubadub"
+    disabled_reason: "Repository no longer exists (GitHub returns 404)"
 
   - url: "https://github.com/cvhooser/recipes"
     title: "Cory VanHooser's Recipes"
@@ -1272,13 +1278,16 @@ feeds:
     title: "Peter Klein's Recipe Book"
     feed_type: github
     branch: "main"
-    enabled: true
+    enabled: false
     tags:
       - cookbook
       - github
     notes: "Found via GitHub search (16 recipes, ⭐ 0)"
     added_by: "dubadub"
     added_at: "2026-09-09"
+    disabled_at: "2026-12-29"
+    disabled_by: "dubadub"
+    disabled_reason: "Repository no longer exists (GitHub returns 404)"
 
   - url: "https://github.com/YourTypicalTeo/CookBuddy"
     title: "Teo's CookBuddy Recipes"
